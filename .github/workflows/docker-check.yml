@@ -26,10 +26,10 @@ jobs:
           touch agents/generator/.env.agent agents/discriminator/.env.agent
 
       - name: Validate the compose file
-        run: docker compose config -q
+        run: docker compose --profile sandbox config -q
 
       - name: Build the image
-        run: docker compose build
+        run: docker compose --profile sandbox build
 
       - name: Smoke test, generator
         run: |

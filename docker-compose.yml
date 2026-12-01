@@ -2,7 +2,7 @@ services:
   generator:
     build:
       context: .
-      dockerfile: Docker
+      dockerfile: Dockerfile
       target: agent
     container_name: agent-generator
     working_dir: /work
@@ -16,7 +16,7 @@ services:
   discriminator:
     build:
       context: .
-      dockerfile: Docker
+      dockerfile: Dockerfile
       target: agent
     container_name: agent-discriminator
     working_dir: /work
@@ -31,7 +31,7 @@ services:
     profiles: [sandbox]
     build:
       context: .
-      dockerfile: Docker
+      dockerfile: Dockerfile
       target: sandbox
     image: adversarial-science-sandbox:latest
     network_mode: none
