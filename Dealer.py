@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent
 ROLES = ("discriminator", "generator")
 SUBMITTERS = {"generator": submit_generator, "discriminator": submit_discriminator}
 BASELINES = {
-    "generator": "return Outputs(total=np.random.default_rng(inputs.seed).normal(size=(inputs.n, 100, 2)))",
+    "generator": "return np.full(values.shape[0], 0.0, dtype=np.float64)",
     "discriminator": "return np.full(values.shape[0], 0.5, dtype=np.float64)",
 }
 
