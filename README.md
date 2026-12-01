@@ -38,6 +38,21 @@ cp .env.example .env      # add the API key from the organizers
 uv run check_keys.py      # verify the key works
 ```
 
+### Using Docker
+
+To run the agents in Docker containers:
+
+```bash
+# Build the Docker images (first time, or after pyproject.toml changes)
+docker compose build
+
+# Terminal 1 - Start the generator agent
+docker compose run --rm generator
+
+# Terminal 2 - Start the discriminator agent
+docker compose run --rm discriminator
+```
+
 ### API key
 
 The organizers provide a key for [SciLifeLab Open LLM](https://openllm.scilifelab.se/), an OpenAI-compatible API. Put it in `.env`, which git ignores, so never commit it:
