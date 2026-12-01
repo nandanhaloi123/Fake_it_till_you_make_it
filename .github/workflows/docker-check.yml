@@ -1,0 +1,48 @@
+name: Docker setup check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:        # adds a manual "Run workflow" button
+
+jobs:
+  check-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Verify required files exist
+        run: |
+          for f in Dockerfile docker-compose.yml pyproject.toml; do
+            test -f "$f" || { echo "Missing: $f"; exit 1; }
+          done
+
+      - name: Create the agent folders and env files
+        # These are untracked locally (clones + .env.agent), so CI recreates them
+        run: |
+          mkdir -p agents/generator agents/discriminator
+          touch agents/generator/.env.agent agents/discriminator/.env.agent
+
+      - name: Validate the compose file
+        run: docker compose config -q
+
+      - name: Build the image
+        run: docker compose build
+
+      - name: Smoke test, generator
+        run: |
+          docker compose run --rm generator python -c "import sys; print(sys.prefix)"
+          docker compose run --rm generator pip check
+
+      - name: Smoke test, discriminator
+        run: |
+          docker compose run --rm discriminator python -c "import sys; print(sys.prefix)"
+          docker compose run --rm discriminator pip check
+
+      - name: Isolation check
+        run: |
+          # Neither container should see the other agent or the Docker socket
+          docker compose run --rm generator sh -c 'test ! -e /var/run/docker.sock && ls /work'
+          docker compose run --rm discriminator sh -c 'test ! -e /var/run/docker.sock && ls /work'
