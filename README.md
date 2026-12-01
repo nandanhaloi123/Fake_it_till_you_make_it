@@ -65,7 +65,7 @@ uv run Dealer.py --data data/synthetic_data.npy --cycles 10 --n 2 --retries 5
 
 ### Dealer
 
-`Dealer.py` first creates a seeded standard-normal generator and a discriminator
+`Dealer.py` first creates a generator that returns only zeros and a discriminator
 that predicts `0.5`. Each cycle freezes G for `n` discriminator improvement
 iterations, then freezes D for `n` generator improvement iterations. A candidate
 replaces the incumbent only when its objective loss is strictly lower. Rejected

@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent
 ROLES = ("discriminator", "generator")
 SUBMITTERS = {"generator": submit_generator, "discriminator": submit_discriminator}
 BASELINES = {
-    "generator": "return np.full((inputs.n, 100, 2), 0, dtype=np.float64)",
+    "generator": "return Outputs(total=np.zeros((inputs.n, 100, 2), dtype=np.float64))",
     "discriminator": "return np.full(values.shape[0], 0.5, dtype=np.float64)",
 }
 
@@ -342,7 +342,7 @@ class Dealer:
                 self.state["events"].append({**failure_context, "implementation": None, "error": result["error"]})
                 raise RuntimeError(f"Cannot validate the {role} baseline: {result['error']}")
             rationale = ("Always predicts 0.5: random-chance discrimination."
-                         if role == "discriminator" else "Draws 100 independent standard-normal 2D points per sample using the supplied seed.")
+                         if role == "discriminator" else "Returns 100 zero-valued coordinate pairs per sample.")
             key = history.add(Path(result["path"]), rationale=rationale,
                               context={"cycle": 0, "iteration": 0, "attempt": 0})
             history.status(key, "baseline", promote=True)
