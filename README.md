@@ -60,7 +60,7 @@ docker compose up -d generator discriminator
 uv run Dealer.py --demo --cycles 1
 
 # Evaluate on your held-out 2D datasets (.npy or .npz)
-uv run Dealer.py --data /path/to/first.npy /path/to/second.npz --cycles 10 --n 2 --retries 5
+uv run Dealer.py --data data/synthetic_data.npy --cycles 10 --n 2 --retries 5
 ```
 
 ### Dealer
