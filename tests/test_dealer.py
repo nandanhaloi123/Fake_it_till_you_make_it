@@ -25,9 +25,9 @@ from agent_support.command_runner import run_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GOOD_D = "return 1 / (1 + np.exp(np.clip(values.sum(axis=1) - 4, -50, 50)))"
-GOOD_G = "return Outputs(total=np.random.default_rng(inputs.seed).normal(loc=4, size=(inputs.n, 2)))"
-BAD_G = "return Outputs(total=np.random.default_rng(inputs.seed).normal(loc=-4, size=(inputs.n, 2)))"
+GOOD_D = "return 1 / (1 + np.exp(np.clip(values.mean(axis=(1, 2)) * 2 - 4, -50, 50)))"
+GOOD_G = "return Outputs(total=np.random.default_rng(inputs.seed).normal(loc=4, size=(inputs.n, 100, 2)))"
+BAD_G = "return Outputs(total=np.random.default_rng(inputs.seed).normal(loc=-4, size=(inputs.n, 100, 2)))"
 
 
 class FixtureSandbox:
@@ -39,7 +39,7 @@ class FixtureSandbox:
     def validate(self, source, role):
         module = load_candidate(source)
         for n in (1, 4, 17):
-            execute(module, role, n=n, seed=42, values=np.zeros((n, 2)))
+            execute(module, role, n=n, seed=42, values=np.zeros((n, 100, 2)))
 
     def generate(self, source, n, seed):
         self.calls.append(("generator", source))
@@ -73,7 +73,7 @@ class DealerTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.real = np.full((12, 2), 4.0)
+        self.real = np.full((12, 100, 2), 4.0)
 
     def make_dealer(self, bodies, **options):
         self.agent = FixtureAgent(bodies)
@@ -120,7 +120,7 @@ class DealerTests(unittest.TestCase):
         self.assertEqual([item["accepted"] for item in result["events"]], [False, False])
         self.assertAlmostEqual(result["events"][0]["evaluation"]["metrics"]["binary_cross_entropy"], np.log(2))
 
-    def test_dealer_mixes_rows_and_scores_matching_private_labels(self):
+    def test_dealer_mixes_whole_samples_and_scores_matching_private_labels(self):
         class CaptureSandbox(FixtureSandbox):
             def __init__(self):
                 super().__init__()
@@ -128,14 +128,14 @@ class DealerTests(unittest.TestCase):
                 self.received = []
 
             def generate(self, source, n, seed):
-                # Unique negative rows let this test trace fakes through the shuffle.
-                fake = -np.column_stack((np.arange(1, n + 1), np.full(n, 2.0)))
+                # Unique coordinates trace every point of each fake sample through mixing.
+                fake = -np.arange(1, n * 100 * 2 + 1, dtype=float).reshape(n, 100, 2)
                 self.generated.append((n, seed, fake.copy()))
                 return fake
 
             def discriminate(self, source, values):
                 self.received.append(values.copy())
-                return np.where(values[:, 0] < 0, 1 - 1e-8, 1e-8)
+                return np.where(values[:, 0, 0] < 0, 1 - 1e-8, 1e-8)
 
         class CaptureMetric(BinaryCrossEntropy):
             def __init__(self):
@@ -144,8 +144,8 @@ class DealerTests(unittest.TestCase):
                 self.labels.append(labels.copy())
                 return super().evaluate(labels, probabilities)
 
-        real_sets = {"first": np.arange(10, 20, dtype=float).reshape(5, 2),
-                     "second": np.arange(30, 36, dtype=float).reshape(3, 2)}
+        real_sets = {"first": np.arange(10, 1010, dtype=float).reshape(5, 100, 2),
+                     "second": np.arange(2000, 2600, dtype=float).reshape(3, 100, 2)}
         sandbox, metric = CaptureSandbox(), CaptureMetric()
         dealer = Dealer(Config(cycles=1, n=1), real_sets, root=self.root,
                         agent=FixtureAgent({"discriminator": [], "generator": []}),
@@ -159,20 +159,23 @@ class DealerTests(unittest.TestCase):
             n, _, fake = sandbox.generated[index]
             batch, labels = sandbox.received[index], metric.labels[index]
             self.assertEqual(n, len(real))
-            self.assertEqual(batch.shape, (2 * n, 2))  # No label column enters D.
-            np.testing.assert_array_equal(labels, (batch[:, 0] < 0).astype(float))
+            self.assertEqual(batch.shape, (2 * n, 100, 2))
+            self.assertEqual(labels.shape, (2 * n,))  # Labels describe whole samples.
+            np.testing.assert_array_equal(labels, (batch[:, 0, 0] < 0).astype(float))
             self.assertEqual(np.count_nonzero(labels == 0), n)
             self.assertEqual(np.count_nonzero(labels == 1), n)
-            # Every original real and fake row appears exactly once, unchanged.
-            np.testing.assert_array_equal(batch[labels == 0][np.argsort(batch[labels == 0, 0])], real)
-            fake_rows = batch[labels == 1]
-            np.testing.assert_array_equal(fake_rows[np.argsort(-fake_rows[:, 0])], fake)
+            # Every sample appears once with all 100 coordinate pairs intact and in order.
+            real_samples = batch[labels == 0]
+            np.testing.assert_array_equal(real_samples[np.argsort(real_samples[:, 0, 0])], real)
+            fake_samples = batch[labels == 1]
+            np.testing.assert_array_equal(fake_samples[np.argsort(-fake_samples[:, 0, 0])], fake)
         # Comparing candidates in one phase repeats the same hidden shuffle.
         dealer.evaluate(pair, 42, {"purpose": "repeat"})
         for first, repeated in zip(sandbox.received[:2], sandbox.received[2:]):
             np.testing.assert_array_equal(first, repeated)
         for role, history in dealer.histories.items():
             manifest = json.loads((history.path / "metadata.json").read_text())
+            self.assertEqual(manifest["sample_shape"], [100, 2])
             self.assertNotIn(str(dealer.shuffle_secret), json.dumps(manifest))
             for record in manifest["implementations"].values():
                 for item in record["evaluations"]:
@@ -230,7 +233,7 @@ class DealerTests(unittest.TestCase):
 
     def test_opponent_errors_are_private(self):
         body = "if np.max(values) > 1e6:\n    raise ValueError('PRIVATE_OPPONENT_DETAIL')\n" + GOOD_D
-        extreme = "return Outputs(total=np.full((inputs.n, 2), 1e20))"
+        extreme = "return Outputs(total=np.full((inputs.n, 100, 2), 1e20))"
         dealer = self.make_dealer({"discriminator": [body], "generator": [extreme, GOOD_G]}, n=1, retries=1)
         result = self.run_dealer(dealer)
         self.assertIn("PRIVATE_OPPONENT_DETAIL", json.dumps(result))
@@ -260,11 +263,13 @@ class DealerTests(unittest.TestCase):
         single = self.root / "single.npy"
         multiple = self.root / "multiple.npz"
         np.save(single, self.real)
-        np.savez(multiple, first=self.real, second=np.zeros((3, 2)))
+        np.savez(multiple, first=self.real, second=np.zeros((3, 100, 2)))
         self.assertEqual(len(load_datasets([single, multiple])), 3)
-        for values in (np.zeros((2, 3)), np.zeros(2), np.empty((0, 2)), np.full((2, 2), np.nan)):
-            with self.assertRaises(ValueError):
-                validate_datasets({"invalid": values})
+        for values in (np.zeros((2, 2)), np.zeros((2, 99, 2)), np.zeros((2, 100, 3)),
+                       np.zeros(2), np.empty((0, 100, 2)), np.full((2, 100, 2), np.nan)):
+            with self.subTest(shape=values.shape):
+                with self.assertRaises(ValueError):
+                    validate_datasets({"invalid": values})
 
     def test_metric_extension(self):
         class CustomMetric:
@@ -286,12 +291,30 @@ class DealerTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse((self.root / "unvalidated").exists())
 
-    def test_discriminator_requires_one_probability_per_row(self):
-        source = self.root / "wrong.py"
-        source.write_text(build_source(Submission(kind="discriminator", body="return np.full(values.shape, 0.5)"),
-                                       ROOT / "agents/discriminator"))
-        with self.assertRaises(ValueError):
-            execute(load_candidate(source), "discriminator", values=np.zeros((3, 2)))
+    def test_discriminator_requires_one_probability_per_whole_sample(self):
+        for shape in ("values.shape", "values.shape[:2]", "(len(values) * 100,)"):
+            with self.subTest(output_shape=shape):
+                source = self.root / "wrong.py"
+                source.write_text(build_source(Submission(kind="discriminator", body=f"return np.full({shape}, 0.5)"),
+                                               ROOT / "agents/discriminator"))
+                with self.assertRaises(ValueError):
+                    execute(load_candidate(source), "discriminator", values=np.zeros((3, 100, 2)))
+
+    def test_generator_requires_100_coordinate_pairs_per_sample(self):
+        for shape in ("(inputs.n, 2)", "(inputs.n, 99, 2)", "(inputs.n, 100, 3)", "(inputs.n * 100, 2)"):
+            with self.subTest(output_shape=shape):
+                source = self.root / "wrong_generator.py"
+                source.write_text(build_source(Submission(kind="generator", body=f"return Outputs(total=np.zeros({shape}))"),
+                                               ROOT / "agents/generator"))
+                with self.assertRaises(ValueError):
+                    execute(load_candidate(source), "generator", n=3, seed=42)
+
+    def test_baselines_preserve_single_sample_batch_dimensions(self):
+        for role in ("generator", "discriminator"):
+            source = self.root / f"{role}.py"
+            source.write_text(build_source(Submission(kind=role, body=BASELINES[role]), ROOT / "agents" / role))
+            result = execute(load_candidate(source), role, n=1, seed=42, values=np.zeros((1, 100, 2)))
+            self.assertEqual(result.shape, (1, 100, 2) if role == "generator" else (1,))
 
     def test_sandbox_mounts_only_candidate_and_no_network(self):
         source = self.root / "candidate.py"
@@ -302,7 +325,7 @@ class DealerTests(unittest.TestCase):
             if command[1] == "run":
                 mount = next(value for value in command if "target=/output" in value)
                 output = Path(mount.split("source=", 1)[1].split(",target=", 1)[0])
-                np.save(output / "result.npy", np.zeros((3, 2)))
+                np.save(output / "result.npy", np.zeros((3, 100, 2)))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         with patch("Dealer.subprocess.run", side_effect=fake_run):
             result = DockerSandbox(Config(cycles=1)).generate(source, 3, 42)
@@ -312,7 +335,7 @@ class DealerTests(unittest.TestCase):
         self.assertIn("no-new-privileges", command)
         self.assertFalse(any(".env" in item or "/agents/" in item for item in command))
         self.assertEqual(commands[-1][:3], ["docker", "rm", "--force"])
-        self.assertEqual(result.shape, (3, 2))
+        self.assertEqual(result.shape, (3, 100, 2))
 
     def test_sandbox_timeout_removes_container(self):
         source = self.root / "candidate.py"
@@ -325,7 +348,7 @@ class DealerTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[-1].args[0][:3], ["docker", "rm", "--force"])
 
     def test_agent_command_uses_json_stdin_without_shell(self):
-        response = {"tool_name": "submit_generator", "arguments": '{"body":"return Outputs(total=np.zeros((inputs.n, 2)))"}'}
+        response = {"tool_name": "submit_generator", "arguments": '{"body":"return Outputs(total=np.zeros((inputs.n, 100, 2)))"}'}
         with patch("Dealer.subprocess.run", return_value=SimpleNamespace(
             returncode=0, stdout=json.dumps(response), stderr=""
         )) as run:
@@ -348,7 +371,7 @@ class DealerTests(unittest.TestCase):
                 output = Path(mount.split("source=", 1)[1].split(",target=", 1)[0])
                 with (output / "result.npy").open("wb") as stream:
                     np.lib.format.write_array_header_1_0(stream, {
-                        "descr": "<f8", "fortran_order": False, "shape": (10**12, 2),
+                        "descr": "<f8", "fortran_order": False, "shape": (10**12, 100, 2),
                     })
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         with patch("Dealer.subprocess.run", side_effect=fake_run), patch("Dealer.np.load") as load:

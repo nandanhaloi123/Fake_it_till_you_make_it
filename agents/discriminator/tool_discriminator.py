@@ -14,8 +14,10 @@ DISCRIMINATOR_TOOL = {
         "Create and validate a discriminator Python file from a fixed template. "
         "Submit only the body of _discriminate(values), without a function "
         "declaration or Markdown. values is a NumPy float array of shape "
-        "(n, 2); NumPy is available as np. Return a NumPy float array of "
-        "shape (n,), one finite probability of being fake in [0, 1] per row. "
+        "(n, 100, 2), containing n samples of 100 coordinate pairs each; "
+        "NumPy is available as np. Return a NumPy float array of "
+        "shape (n,), one finite probability of being fake in [0, 1] per "
+        "whole 100-point sample, not per coordinate pair. "
         "The template wraps the result in Outputs and validates it. "
         "Use only Python's standard library and packages already installed."
     ),

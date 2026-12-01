@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent
 ROLES = ("discriminator", "generator")
 SUBMITTERS = {"generator": submit_generator, "discriminator": submit_discriminator}
 BASELINES = {
-    "generator": "return Outputs(total=np.random.default_rng(inputs.seed).normal(size=(inputs.n, 2)))",
+    "generator": "return Outputs(total=np.random.default_rng(inputs.seed).normal(size=(inputs.n, 100, 2)))",
     "discriminator": "return np.full(values.shape[0], 0.5, dtype=np.float64)",
 }
 
@@ -163,7 +163,7 @@ class DockerSandbox:
                 if result.stat().st_size != len("validated\n") or result.read_text() != "validated\n":
                     raise ExecutionError(role, "Runtime validation did not complete")
                 return None
-            expected = (n, 2) if role == "generator" else (len(values),)
+            expected = (n, 100, 2) if role == "generator" else (len(values),)
             if result.stat().st_size > math.prod(expected) * 8 + 4096:
                 raise ExecutionError(role, "Sandbox output exceeds the expected array size")
             try:
@@ -237,7 +237,7 @@ class History:
         self.data = {
             "schema_version": 1, "run_id": run_id, "role": role,
             "metric": metric_name, "objective": "minimize objective_loss",
-            "sample_shape": [2], "current": None, "implementations": {}, "failures": [],
+            "sample_shape": [100, 2], "current": None, "implementations": {}, "failures": [],
         }
         self.save()
 
@@ -327,6 +327,7 @@ class Dealer:
         for index, real in enumerate(self.datasets.values()):
             data_seed = int(np.random.SeedSequence([seed, index]).generate_state(1)[0])
             fake = self.sandbox.generate(sources["generator"], len(real), data_seed)
+            # Mix whole 100-point samples along the batch axis; never flatten points.
             values = np.concatenate((real, fake), axis=0)
             labels = np.concatenate((np.zeros(len(real)), np.ones(len(fake))))
             shuffle_rng = np.random.default_rng(np.random.SeedSequence([self.shuffle_secret, seed, index]))
@@ -434,8 +435,8 @@ def validate_datasets(datasets: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     validated = {}
     for name, values in datasets.items():
         array = np.asarray(values, dtype=np.float64)
-        if array.ndim != 2 or array.shape[1] != 2 or not len(array) or not np.all(np.isfinite(array)):
-            raise ValueError(f"Dataset {name!r} must be a nonempty finite array with shape (n, 2)")
+        if array.ndim != 3 or array.shape[1:] != (100, 2) or not len(array) or not np.all(np.isfinite(array)):
+            raise ValueError(f"Dataset {name!r} must be a nonempty finite array with shape (n, 100, 2)")
         validated[name] = array.copy()
     return validated
 
@@ -474,7 +475,7 @@ def main(argv=None):
     parser.add_argument("--retries", type=int, default=5, help="Retries after a failed attempt (default: 5)")
     parser.add_argument("--seed", type=int, default=0)
     data = parser.add_mutually_exclusive_group(required=True)
-    data.add_argument("--data", type=Path, nargs="+", help="Held-out .npy/.npz arrays, each shaped (n, 2)")
+    data.add_argument("--data", type=Path, nargs="+", help="Held-out .npy/.npz arrays, each shaped (n, 100, 2)")
     data.add_argument("--demo", action="store_true", help="Explicitly use two synthetic demonstration datasets")
     parser.add_argument("--script-timeout", type=float, default=30)
     parser.add_argument("--agent-timeout", type=float, default=180)
@@ -492,8 +493,8 @@ def main(argv=None):
                         agent_command=tuple(shlex.split(args.agent_command)))
         if args.demo:
             rng = np.random.default_rng(config.seed)
-            datasets = {"demo-normal": rng.normal(size=(256, 2)),
-                        "demo-shifted": rng.normal(loc=(1.5, -0.5), size=(256, 2))}
+            datasets = {"demo-normal": rng.normal(size=(256, 100, 2)),
+                        "demo-shifted": rng.normal(loc=(1.5, -0.5), size=(256, 100, 2))}
         else:
             datasets = load_datasets(args.data)
         metric = None

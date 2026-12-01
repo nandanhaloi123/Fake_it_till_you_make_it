@@ -74,12 +74,15 @@ to 2 and `--retries` to 5 retries after the initial failed attempt. Exhausting
 retries records the failure, preserves the incumbent, and advances to the next
 iteration. A failure to evaluate the incumbent at a phase boundary stops the run.
 
-Each dataset must be a nonempty finite array of shape `(samples, 2)`. A `.npz`
-file can contain several such arrays. Dealer generates an equal number of fake
-rows per dataset, shuffles real and fake rows, and asks D for one probability
-of being fake per row, shaped `(samples,)`. The existing `Inputs` / `run` /
-`Outputs(total=...)` interface is preserved. D's template validates one
-probability per row. G receives no real samples; D receives the mixed samples
+Each dataset must be a nonempty finite array of shape `(samples, 100, 2)`.
+Each sample contains 100 coordinate pairs from a 2D distribution. A `.npz`
+file can contain several such arrays. G receives the number of whole samples
+as `inputs.n` and returns `(inputs.n, 100, 2)`. Dealer generates an equal number
+of fake samples per dataset, shuffles whole real and fake samples, and asks D
+for one probability of being fake per sample. D receives `(2 * samples, 100, 2)`
+and returns `(2 * samples,)`. The existing `Inputs` / `run` / `Outputs(total=...)`
+interface is preserved. The 100 coordinate pairs within each sample stay
+together throughout mixing and scoring. G receives no real samples; D receives the mixed samples
 only inside its execution sandbox. Neither model receives real-data files or
 the opponent's code. These are evaluation datasets; no train/judge split or
 independent judge is currently implemented.
@@ -93,9 +96,10 @@ be deterministic for the same inputs/seed. To replace the metric, implement
 `BinaryCrossEntropy` in `Dealer.py`, then pass `--metric your_module:YourMetric`.
 `objective` must return a finite loss to minimize for the requested role.
 
-Dealer concatenates real and fake rows into a balanced `(2 * samples, 2)`
-batch and applies the same permutation to the coordinates and its private
-labels (`0` real, `1` fake). D receives only the shuffled coordinates. Shuffling
+Dealer concatenates real and fake samples into a balanced `(2 * samples, 100, 2)`
+batch along axis 0 and applies the same permutation to the whole samples and
+its private labels (`0` real, `1` fake), shaped `(2 * samples,)`. Each label
+describes the entire 100-point sample. D receives only the shuffled samples. Shuffling
 uses a separate random secret stored only in `runs/<run-id>/state.json`;
 agent manifests never contain shuffle seeds. This prevents a model from
 reconstructing the labels from a published experiment or generator seed.

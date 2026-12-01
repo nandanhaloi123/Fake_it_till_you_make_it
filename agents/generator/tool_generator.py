@@ -15,7 +15,8 @@ GENERATOR_TOOL = {
         "Submit only the body of run(inputs), without a function declaration "
         "or Markdown. inputs.n and inputs.seed are integers. NumPy is available "
         "as np. Return Outputs(total=array), where array is a finite NumPy "
-        "float array of shape (inputs.n, 2), one 2D sample per row. "
+        "float array of shape (inputs.n, 100, 2). inputs.n counts whole "
+        "samples; each sample contains 100 coordinate pairs from a 2D distribution. "
         "Use only Python's standard library and packages already installed."
     ),
     "strict": True,

@@ -20,7 +20,7 @@ def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None):
     if not isinstance(result, module.Outputs):
         raise ValueError("run must return Outputs(total=...)")
     array = np.asarray(result.total, dtype=np.float64)
-    expected = (n, 2) if kind == "generator" else (len(values),)
+    expected = (n, 100, 2) if kind == "generator" else (len(values),)
     if array.shape != expected or not np.all(np.isfinite(array)):
         raise ValueError(f"Expected finite output of shape {expected}; got {array.shape}")
     if kind == "discriminator" and np.any((array < 0) | (array > 1)):
@@ -42,7 +42,7 @@ def main():
     if args.operation == "validate":
         for n in (1, 4, 17):
             for seed in (0, 42):
-                values = np.random.default_rng(seed).normal(size=(n, 2))
+                values = np.random.default_rng(seed).normal(size=(n, 100, 2))
                 first = execute(module, args.kind, n=n, seed=seed, values=values.copy())
                 second = execute(module, args.kind, n=n, seed=seed, values=values.copy())
                 if not np.array_equal(first, second):

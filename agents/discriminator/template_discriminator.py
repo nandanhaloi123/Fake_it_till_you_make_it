@@ -14,8 +14,8 @@ class Inputs(BaseModel):
     @classmethod
     def as_float_array(cls, value: object) -> FloatArray:
         array = np.asarray(value, dtype=np.float64)
-        if array.ndim != 2 or array.shape[1] != 2 or not np.all(np.isfinite(array)):
-            raise ValueError("values must contain finite 2D samples with shape (n, 2)")
+        if array.ndim != 3 or array.shape[1:] != (100, 2) or not np.all(np.isfinite(array)):
+            raise ValueError("values must contain finite samples with shape (n, 100, 2)")
         return array
 
 
@@ -34,7 +34,7 @@ class Outputs(BaseModel):
 
 
 def _discriminate(values: FloatArray) -> FloatArray:
-    """Return one probability of being fake per row, with shape (n,)."""
+    """Return one probability of being fake per 100-point sample, shape (n,)."""
     # Agent-generated implementation goes here.
     raise NotImplementedError("Provide the discriminator implementation")
 
