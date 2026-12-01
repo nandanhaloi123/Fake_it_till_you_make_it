@@ -93,6 +93,13 @@ be deterministic for the same inputs/seed. To replace the metric, implement
 `BinaryCrossEntropy` in `Dealer.py`, then pass `--metric your_module:YourMetric`.
 `objective` must return a finite loss to minimize for the requested role.
 
+Dealer concatenates real and fake rows into a balanced `(2 * samples, 2)`
+batch and applies the same permutation to the coordinates and its private
+labels (`0` real, `1` fake). D receives only the shuffled coordinates. Shuffling
+uses a separate random secret stored only in `runs/<run-id>/state.json`;
+agent manifests never contain shuffle seeds. This prevents a model from
+reconstructing the labels from a published experiment or generator seed.
+
 Each agent's folder is mounted read-only. Only Dealer publishes validated
 submissions and updates their manifests:
 
@@ -132,6 +139,23 @@ the tool call. Use stderr for runner diagnostics.
 Run the local tests with `uv run python -m unittest discover -s tests -v`. Tests
 use hand-authored fixtures and mocks for Docker/API boundaries; the `--demo`
 command above exercises real containers and requires working API credentials.
+
+### Model API connectivity
+
+The two agent containers use separate bridge networks with external connectivity
+enabled. They initiate outgoing HTTPS connections to the configured model API
+(normally TCP port 443); no `ports:` mapping or Dockerfile `EXPOSE` instruction
+is needed for these client requests. Dealer contacts their runners through
+`docker exec`. Generated Python runs in separate sandboxes with `--network none`.
+
+Set `OPENLLM_API_KEY` in **each** agent's `.env.agent` file and configure
+`OPENLLM_BASE_URL` and, optionally, `OPENLLM_MODEL`. The root `.env` used by
+`check_keys.py` is not automatically passed to the agent containers. After
+changing these environment files, recreate the containers to apply the values:
+
+```bash
+docker compose up -d --force-recreate generator discriminator
+```
 
 ### API key
 

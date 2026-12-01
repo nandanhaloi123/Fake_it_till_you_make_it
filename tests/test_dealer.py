@@ -120,6 +120,84 @@ class DealerTests(unittest.TestCase):
         self.assertEqual([item["accepted"] for item in result["events"]], [False, False])
         self.assertAlmostEqual(result["events"][0]["evaluation"]["metrics"]["binary_cross_entropy"], np.log(2))
 
+    def test_dealer_mixes_rows_and_scores_matching_private_labels(self):
+        class CaptureSandbox(FixtureSandbox):
+            def __init__(self):
+                super().__init__()
+                self.generated = []
+                self.received = []
+
+            def generate(self, source, n, seed):
+                # Unique negative rows let this test trace fakes through the shuffle.
+                fake = -np.column_stack((np.arange(1, n + 1), np.full(n, 2.0)))
+                self.generated.append((n, seed, fake.copy()))
+                return fake
+
+            def discriminate(self, source, values):
+                self.received.append(values.copy())
+                return np.where(values[:, 0] < 0, 1 - 1e-8, 1e-8)
+
+        class CaptureMetric(BinaryCrossEntropy):
+            def __init__(self):
+                self.labels = []
+            def evaluate(self, labels, probabilities):
+                self.labels.append(labels.copy())
+                return super().evaluate(labels, probabilities)
+
+        real_sets = {"first": np.arange(10, 20, dtype=float).reshape(5, 2),
+                     "second": np.arange(30, 36, dtype=float).reshape(3, 2)}
+        sandbox, metric = CaptureSandbox(), CaptureMetric()
+        dealer = Dealer(Config(cycles=1, n=1), real_sets, root=self.root,
+                        agent=FixtureAgent({"discriminator": [], "generator": []}),
+                        sandbox=sandbox, metric=metric)
+        dealer.initialize()
+        pair = {role: history.data["current"] for role, history in dealer.histories.items()}
+        evaluation = dealer.evaluate(pair, 42, {"purpose": "test"})
+        self.assertLess(evaluation["metrics"][metric.name], 1e-7)
+        self.assertEqual(len(sandbox.received), 2)
+        for index, real in enumerate(real_sets.values()):
+            n, _, fake = sandbox.generated[index]
+            batch, labels = sandbox.received[index], metric.labels[index]
+            self.assertEqual(n, len(real))
+            self.assertEqual(batch.shape, (2 * n, 2))  # No label column enters D.
+            np.testing.assert_array_equal(labels, (batch[:, 0] < 0).astype(float))
+            self.assertEqual(np.count_nonzero(labels == 0), n)
+            self.assertEqual(np.count_nonzero(labels == 1), n)
+            # Every original real and fake row appears exactly once, unchanged.
+            np.testing.assert_array_equal(batch[labels == 0][np.argsort(batch[labels == 0, 0])], real)
+            fake_rows = batch[labels == 1]
+            np.testing.assert_array_equal(fake_rows[np.argsort(-fake_rows[:, 0])], fake)
+        # Comparing candidates in one phase repeats the same hidden shuffle.
+        dealer.evaluate(pair, 42, {"purpose": "repeat"})
+        for first, repeated in zip(sandbox.received[:2], sandbox.received[2:]):
+            np.testing.assert_array_equal(first, repeated)
+        for role, history in dealer.histories.items():
+            manifest = json.loads((history.path / "metadata.json").read_text())
+            self.assertNotIn(str(dealer.shuffle_secret), json.dumps(manifest))
+            for record in manifest["implementations"].values():
+                for item in record["evaluations"]:
+                    self.assertNotIn("seed", item)
+                    self.assertNotIn("labels", item)
+        private = json.loads((dealer.private_path / "state.json").read_text())
+        self.assertEqual(private["shuffle_secret"], dealer.shuffle_secret)
+
+    def test_shuffle_cannot_be_reconstructed_from_public_seed(self):
+        dealer = self.make_dealer({"discriminator": [], "generator": []}, n=1)
+        dealer.initialize()
+        pair = {role: history.data["current"] for role, history in dealer.histories.items()}
+        batches = []
+        discriminate = self.sandbox.discriminate
+        def capture(source, values):
+            batches.append(values.copy())
+            return discriminate(source, values)
+        self.sandbox.discriminate = capture
+        dealer.shuffle_secret = 123456789
+        dealer.evaluate(pair, 42, {"purpose": "first"})
+        dealer.shuffle_secret = 987654321
+        dealer.evaluate(pair, 42, {"purpose": "second"})
+        # The public seed, generator and real data are identical, but order is private.
+        self.assertFalse(np.array_equal(batches[0], batches[1]))
+
     def test_invalid_submissions_retry_without_publishing(self):
         dealer = self.make_dealer({
             "discriminator": ["return (", "return np.zeros(values.shape)", GOOD_D],

@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -284,6 +285,9 @@ class Dealer:
         self.metric = metric or BinaryCrossEntropy()
         self.sandbox = sandbox or DockerSandbox(config)
         self.agent = agent or DockerAgent(config)
+        # A public experiment/generator seed must not reveal the batch labels.
+        # Keep this salt only in Dealer's private state so batches can be replayed.
+        self.shuffle_secret = secrets.randbits(128)
         self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
         self.root = Path(root).resolve()
         self.private_path = self.root / "runs" / self.run_id
@@ -295,6 +299,7 @@ class Dealer:
         self.state = {
             "run_id": self.run_id, "created_at": now(), "status": "initialized",
             "config": vars(config), "metric": self.metric.name,
+            "shuffle_secret": self.shuffle_secret,
             "datasets": {name: list(array.shape) for name, array in self.datasets.items()},
             "events": [], "current": {},
         }
@@ -322,9 +327,11 @@ class Dealer:
         for index, real in enumerate(self.datasets.values()):
             data_seed = int(np.random.SeedSequence([seed, index]).generate_state(1)[0])
             fake = self.sandbox.generate(sources["generator"], len(real), data_seed)
-            values = np.concatenate((real, fake))
+            values = np.concatenate((real, fake), axis=0)
             labels = np.concatenate((np.zeros(len(real)), np.ones(len(fake))))
-            order = np.random.default_rng(data_seed).permutation(len(values))
+            shuffle_rng = np.random.default_rng(np.random.SeedSequence([self.shuffle_secret, seed, index]))
+            order = shuffle_rng.permutation(len(values))
+            # Only coordinates cross the sandbox boundary; Dealer retains labels.
             probabilities = self.sandbox.discriminate(sources["discriminator"], values[order])
             score = float(self.metric.evaluate(labels[order], probabilities))
             if not math.isfinite(score):
@@ -339,7 +346,7 @@ class Dealer:
             opponent = "generator" if role == "discriminator" else "discriminator"
             history = self.histories[role]
             history.data["implementations"][pair[role]]["evaluations"].append({
-                **context, "at": now(), "seed": seed,
+                **context, "at": now(),
                 "opponent_revision": self.histories[opponent].data["implementations"][pair[opponent]]["sha256"],
                 "metrics": {self.metric.name: score}, "objective_loss": objectives[role],
             })
