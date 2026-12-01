@@ -41,6 +41,10 @@ BASELINES = {
 # Nearest-class-mean on per-sample mean/std, fitted on the labelled training set. A constant
 # 0.5 D gives BCE = ln 2 for every G, so every G candidate ties and is rejected (deadlock).
 # Starting from this non-constant D gives G a signal from cycle 1. Selected with --d-baseline.
+# All-zero fakes are degenerate (zero variance): any D separates them perfectly and saturates,
+# which hides G's first improvements. Selected with --g-baseline.
+NOISE_G_BASELINE = ("rng = np.random.default_rng(inputs.seed)\n"
+                    "return Outputs(total=rng.uniform(-1.0, 1.0, size=(inputs.n, 100, 2)))")
 INFORMATIVE_D_BASELINE = (
         
         "if train_labels.min() == train_labels.max():\n"
@@ -87,8 +91,10 @@ class Metric(Protocol):
 
 class BinaryCrossEntropy:
     name = "binary_cross_entropy"
-    # Clip at 1% so a single confidently wrong sample costs at most ln(100) ≈ 4.6, not ~27.6.
-    eps = 0.01
+    # Clip so one confidently wrong sample costs at most ln(1e6) ≈ 13.8 (not ~27.6), while
+    # keeping resolution near 0/1: with eps = 0.01 a confident D pinned every score at the
+    # floor -ln(0.99), so G improvements were invisible (all ties).
+    eps = 1e-6
 
     def evaluate(self, labels: np.ndarray, probabilities: np.ndarray) -> float:
         p = np.clip(probabilities, self.eps, 1 - self.eps)
@@ -115,6 +121,8 @@ class Config:
     cpus: float = 1
     # "constant" (0.5, kept as the library default for the unit tests) or "informative".
     d_baseline: str = "constant"
+    g_baseline: str = "zeros"           # "zeros" (unit-test default) or "noise"
+    reject_identical: bool = False      # treat resubmitting the current source as a failed attempt
 
     def __post_init__(self):
         if self.cycles < 1 or self.n < 1 or self.retries < 0 or self.seed < 0:
@@ -366,6 +374,7 @@ class Dealer:
             filename = history.next_filename(0, 0, 0)
             self.log(f"  {role.title()}: {filename}")
             body = (INFORMATIVE_D_BASELINE if role == "discriminator" and self.config.d_baseline == "informative"
+                    else NOISE_G_BASELINE if role == "generator" and self.config.g_baseline == "noise"
                     else BASELINES[role])
             result = SUBMITTERS[role](json.dumps({"body": body}), history.path,
                                       validator=self.sandbox.validate, filename=filename)
@@ -377,8 +386,9 @@ class Dealer:
                 raise RuntimeError(f"Cannot validate the {role} baseline: {result['error']}")
             rationale = ("Nearest class mean on per-sample mean/std, fitted on the labelled training set."
                          if role == "discriminator" and self.config.d_baseline == "informative"
-                         else "Always predicts 0.5: random-chance discrimination."
-                         if role == "discriminator" else "Returns 100 zero-valued coordinate pairs per sample.")
+                         else "Always predicts 0.5: random-chance discrimination." if role == "discriminator"
+                         else "Uniform noise in [-1, 1] for every coordinate." if self.config.g_baseline == "noise"
+                         else "Returns 100 zero-valued coordinate pairs per sample.")
             key = history.add(Path(result["path"]), rationale=rationale,
                               context={"cycle": 0, "iteration": 0, "attempt": 0})
             history.status(key, "baseline", promote=True)
@@ -517,6 +527,11 @@ class Dealer:
                     if not result["ok"]:
                         raise RuntimeError(result["error"])
                     key = history.add(Path(result["path"]), rationale=response.get("rationale", ""), context=context)
+                    if (self.config.reject_identical and history.data["implementations"][key]["sha256"]
+                            == history.data["implementations"][pair[role]]["sha256"]):
+                        # Weak models often resubmit the current file; spend the retry on a real change.
+                        raise RuntimeError("Submitted source is identical to the current implementation. "
+                                           "Change the code in a way you expect to lower your objective_loss.")
                     candidate_pair = {**pair, role: key}
                     stage = "evaluation"
                     self.log(f"    Evaluating the validated candidate against frozen {opponent_file}...")
@@ -697,6 +712,10 @@ def main(argv=None):
                         help="Command inside each container, consuming/returning JSON; no shell expansion")
     parser.add_argument("--memory", default="512m")
     parser.add_argument("--cpus", type=float, default=1)
+    parser.add_argument("--g-baseline", choices=("noise", "zeros"), default="noise",
+                        help="Starting generator (default: uniform noise; all-zero fakes saturate D)")
+    parser.add_argument("--allow-identical", dest="reject_identical", action="store_false",
+                        help="Do not treat resubmitting the current source as a failed attempt")
     parser.add_argument("--d-baseline", choices=("informative", "constant"), default="informative",
                         help="Starting discriminator (default: informative; constant 0.5 deadlocks G)")
     parser.add_argument("--metric", help="Optional importable module:factory implementing the Metric protocol")

@@ -54,6 +54,9 @@ def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
         "Lower objective_loss is better. Scores from different opponent revisions "
         "are not directly comparable. Learn from your own code and scalar feedback. "
         "Keep code deterministic for a generator seed and for discriminator inputs. "
+        "Each turn, submit a CHANGED implementation that you expect to lower your objective_loss "
+        "relative to the current one (metadata.current); resubmitting identical code is rejected. "
+        "Read the 'feedback' in your evaluations and the decision_reason of rejected attempts. "
         "Installed packages: " + ", ".join(packages)
     )
     # Earlier versions appended a hard-coded real sample here, but the continuation lines were
