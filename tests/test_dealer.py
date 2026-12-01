@@ -48,10 +48,11 @@ class FixtureSandbox:
         except Exception as error:
             raise ExecutionError("generator", str(error)) from error
 
-    def discriminate(self, source, values):
+    def discriminate(self, source, values, train_values=None, train_labels=None):
         self.calls.append(("discriminator", source))
         try:
-            return execute(load_candidate(source), "discriminator", values=values)
+            return execute(load_candidate(source), "discriminator", values=values,
+                           train_values=train_values, train_labels=train_labels)
         except Exception as error:
             raise ExecutionError("discriminator", str(error)) from error
 
@@ -73,7 +74,8 @@ class DealerTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.real = np.full((12, 100, 2), 4.0)
+        # 24 samples: half go to D's training split, so test batches (2 x 12) still exceed 17.
+        self.real = np.full((24, 100, 2), 4.0)
 
     def make_dealer(self, bodies, **options):
         self.agent = FixtureAgent(bodies)
@@ -133,7 +135,7 @@ class DealerTests(unittest.TestCase):
                 self.generated.append((n, seed, fake.copy()))
                 return fake
 
-            def discriminate(self, source, values):
+            def discriminate(self, source, values, train_values=None, train_labels=None):
                 self.received.append(values.copy())
                 return np.where(values[:, 0, 0] < 0, 1 - 1e-8, 1e-8)
 
@@ -153,10 +155,12 @@ class DealerTests(unittest.TestCase):
         dealer.initialize()
         pair = {role: history.data["current"] for role, history in dealer.histories.items()}
         evaluation = dealer.evaluate(pair, 42, {"purpose": "test"})
-        self.assertLess(evaluation["metrics"][metric.name], 1e-7)
+        # BCE is clipped at p in [0.01, 0.99], so a perfect D scores -ln(0.99).
+        self.assertAlmostEqual(evaluation["metrics"][metric.name], -np.log(0.99))
         self.assertEqual(len(sandbox.received), 2)
-        for index, real in enumerate(real_sets.values()):
-            n, _, fake = sandbox.generated[index]
+        for index, (_, real) in enumerate(dealer.splits.values()):
+            # G is called twice per dataset: training fakes for D, then test fakes.
+            n, _, fake = sandbox.generated[2 * index + 1]
             batch, labels = sandbox.received[index], metric.labels[index]
             self.assertEqual(n, len(real))
             self.assertEqual(batch.shape, (2 * n, 100, 2))
@@ -166,7 +170,8 @@ class DealerTests(unittest.TestCase):
             self.assertEqual(np.count_nonzero(labels == 1), n)
             # Every sample appears once with all 100 coordinate pairs intact and in order.
             real_samples = batch[labels == 0]
-            np.testing.assert_array_equal(real_samples[np.argsort(real_samples[:, 0, 0])], real)
+            np.testing.assert_array_equal(real_samples[np.argsort(real_samples[:, 0, 0])],
+                                          real[np.argsort(real[:, 0, 0])])
             fake_samples = batch[labels == 1]
             np.testing.assert_array_equal(fake_samples[np.argsort(-fake_samples[:, 0, 0])], fake)
         # Comparing candidates in one phase repeats the same hidden shuffle.
@@ -190,9 +195,9 @@ class DealerTests(unittest.TestCase):
         pair = {role: history.data["current"] for role, history in dealer.histories.items()}
         batches = []
         discriminate = self.sandbox.discriminate
-        def capture(source, values):
+        def capture(source, values, *train):
             batches.append(values.copy())
-            return discriminate(source, values)
+            return discriminate(source, values, *train)
         self.sandbox.discriminate = capture
         dealer.shuffle_secret = 123456789
         dealer.evaluate(pair, 42, {"purpose": "first"})

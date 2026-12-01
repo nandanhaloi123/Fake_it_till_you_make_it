@@ -44,7 +44,7 @@ class ReportingTests(unittest.TestCase):
     def make_dealer(self, bodies=None, *, n=2, retries=1, metric=None, agent=None):
         bodies = bodies or {"discriminator": [GOOD_D, BASELINES["discriminator"]], "generator": [GOOD_G, BAD_G]}
         self.agent = agent or FixtureAgent(bodies)
-        return Dealer(Config(cycles=1, n=n, retries=retries), {"fixture": np.full((12, 100, 2), 4.0)},
+        return Dealer(Config(cycles=1, n=n, retries=retries), {"fixture": np.full((24, 100, 2), 4.0)},
                       root=self.root, agent=self.agent, sandbox=FixtureSandbox(), metric=metric)
 
     def run_dealer(self, dealer):

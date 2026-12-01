@@ -38,6 +38,21 @@ BASELINES = {
     "generator": "return Outputs(total=np.zeros((inputs.n, 100, 2), dtype=np.float64))",
     "discriminator": "return np.full(values.shape[0], 0.5, dtype=np.float64)",
 }
+# Nearest-class-mean on per-sample mean/std, fitted on the labelled training set. A constant
+# 0.5 D gives BCE = ln 2 for every G, so every G candidate ties and is rejected (deadlock).
+# Starting from this non-constant D gives G a signal from cycle 1. Selected with --d-baseline.
+INFORMATIVE_D_BASELINE = (
+        
+        "if train_labels.min() == train_labels.max():\n"
+        "    return np.full(values.shape[0], 0.5, dtype=np.float64)\n"
+        "def feats(x):\n"
+        "    return np.concatenate([x.mean(axis=1), x.std(axis=1)], axis=1)\n"
+        "ft, f = feats(train_values), feats(values)\n"
+        "scale = ft.std(axis=0) + 1e-9\n"
+        "d_real = (((f - ft[train_labels == 0].mean(axis=0)) / scale) ** 2).sum(axis=1)\n"
+        "d_fake = (((f - ft[train_labels == 1].mean(axis=0)) / scale) ** 2).sum(axis=1)\n"
+        "return 1 / (1 + np.exp(np.clip(d_fake - d_real, -50, 50)))"
+)
 
 
 def now() -> str:
@@ -70,9 +85,11 @@ class Metric(Protocol):
 
 class BinaryCrossEntropy:
     name = "binary_cross_entropy"
+    # Clip at 1% so a single confidently wrong sample costs at most ln(100) ≈ 4.6, not ~27.6.
+    eps = 0.01
 
     def evaluate(self, labels: np.ndarray, probabilities: np.ndarray) -> float:
-        p = np.clip(probabilities, 1e-12, 1 - 1e-12)
+        p = np.clip(probabilities, self.eps, 1 - self.eps)
         return float(-np.mean(labels * np.log(p) + (1 - labels) * np.log1p(-p)))
 
     def objective(self, role: str, score: float) -> float:
@@ -94,12 +111,16 @@ class Config:
     discriminator_container: str = "agent-discriminator"
     memory: str = "512m"
     cpus: float = 1
+    # "constant" (0.5, kept as the library default for the unit tests) or "informative".
+    d_baseline: str = "constant"
 
     def __post_init__(self):
         if self.cycles < 1 or self.n < 1 or self.retries < 0 or self.seed < 0:
             raise ValueError("cycles/n must be positive; retries/seed must be nonnegative")
         if self.script_timeout <= 0 or self.agent_timeout <= 0 or self.cpus <= 0:
             raise ValueError("Timeouts and CPU limit must be positive")
+        if self.d_baseline not in ("constant", "informative"):
+            raise ValueError("d_baseline must be 'constant' or 'informative'")
         if not self.agent_command:
             raise ValueError("agent_command must not be empty")
 
@@ -116,7 +137,7 @@ class DockerSandbox:
     def __init__(self, config: Config):
         self.config = config
 
-    def _run(self, source: Path, role: str, operation: str, *, n=0, seed=0, values=None):
+    def _run(self, source: Path, role: str, operation: str, *, n=0, seed=0, values=None, train=None):
         name = f"dealer-sandbox-{uuid.uuid4().hex}"
         with tempfile.TemporaryDirectory(prefix="dealer-sandbox-") as temporary:
             stage = Path(temporary)
@@ -140,6 +161,10 @@ class DockerSandbox:
                 input_file = stage / "input.npy"
                 np.save(input_file, values, allow_pickle=False)
                 command += ["--mount", f"type=bind,source={input_file},target=/input.npy,readonly"]
+            if train is not None:
+                train_file = stage / "train.npz"
+                np.savez(train_file, train_values=train[0], train_labels=train[1])
+                command += ["--mount", f"type=bind,source={train_file},target=/train.npz,readonly"]
             command += [
                 self.config.sandbox_image, operation,
                 "--source", "/candidate.py", "--kind", role,
@@ -148,6 +173,8 @@ class DockerSandbox:
             ]
             if values is not None:
                 command += ["--input", "/input.npy"]
+            if train is not None:
+                command += ["--train", "/train.npz"]
             try:
                 process = subprocess.run(command, capture_output=True, text=True,
                                          timeout=self.config.script_timeout)
@@ -197,8 +224,9 @@ class DockerSandbox:
     def generate(self, source: Path, n: int, seed: int) -> np.ndarray:
         return self._run(source, "generator", "generate", n=n, seed=seed)
 
-    def discriminate(self, source: Path, values: np.ndarray) -> np.ndarray:
-        return self._run(source, "discriminator", "discriminate", values=values)
+    def discriminate(self, source: Path, values: np.ndarray, train_values=None, train_labels=None) -> np.ndarray:
+        train = None if train_values is None else (train_values, train_labels)
+        return self._run(source, "discriminator", "discriminate", values=values, train=train)
 
 
 class DockerAgent:
@@ -292,6 +320,8 @@ class Dealer:
     ):
         self.config = config
         self.datasets = validate_datasets(datasets)
+        # Disjoint real train/test halves: D fits on train, is scored on test.
+        self.splits = split_datasets(self.datasets, config.seed)
         self.metric = metric or BinaryCrossEntropy()
         self.sandbox = sandbox or DockerSandbox(config)
         self.agent = agent or DockerAgent(config)
@@ -333,7 +363,9 @@ class Dealer:
             history = self.histories[role]
             filename = history.next_filename(0, 0, 0)
             self.log(f"  {role.title()}: {filename}")
-            result = SUBMITTERS[role](json.dumps({"body": BASELINES[role]}), history.path,
+            body = (INFORMATIVE_D_BASELINE if role == "discriminator" and self.config.d_baseline == "informative"
+                    else BASELINES[role])
+            result = SUBMITTERS[role](json.dumps({"body": body}), history.path,
                                       validator=self.sandbox.validate, filename=filename)
             if not result["ok"]:
                 failure_context = {"cycle": 0, "phase": role, "iteration": 0, "attempt": 0,
@@ -341,7 +373,9 @@ class Dealer:
                 history.failure(failure_context, result["error"])
                 self.state["events"].append({**failure_context, "implementation": None, "error": result["error"]})
                 raise RuntimeError(f"Cannot validate the {role} baseline: {result['error']}")
-            rationale = ("Always predicts 0.5: random-chance discrimination."
+            rationale = ("Nearest class mean on per-sample mean/std, fitted on the labelled training set."
+                         if role == "discriminator" and self.config.d_baseline == "informative"
+                         else "Always predicts 0.5: random-chance discrimination."
                          if role == "discriminator" else "Returns 100 zero-valued coordinate pairs per sample.")
             key = history.add(Path(result["path"]), rationale=rationale,
                               context={"cycle": 0, "iteration": 0, "attempt": 0})
@@ -352,10 +386,20 @@ class Dealer:
     def evaluate(self, pair: dict[str, str], seed: int, context: dict) -> dict:
         sources = {role: self.histories[role].source(key) for role, key in pair.items()}
         total, count = 0.0, 0
-        for index, real in enumerate(self.datasets.values()):
+        d_stats = dict.fromkeys(("real_correct", "real_total", "fake_correct", "fake_total",
+                                 "confident_errors", "sum_p_real", "sum_p_fake"), 0.0)
+        g_feedback = []
+        for index, (train_real, real) in enumerate(self.splits.values()):
             data_seed = int(np.random.SeedSequence([seed, index]).generate_state(1)[0])
-            self.log(f"    Dataset {index + 1}/{len(self.datasets)}: running G to generate {len(real)} fake samples...")
+            train_seed = int(np.random.SeedSequence([seed, index, 1]).generate_state(1)[0])
+            self.log(f"    Dataset {index + 1}/{len(self.splits)}: running G for {len(train_real)} training "
+                     f"and {len(real)} test fakes...")
+            train_fake = self.sandbox.generate(sources["generator"], len(train_real), train_seed)
             fake = self.sandbox.generate(sources["generator"], len(real), data_seed)
+            train_values = np.concatenate((train_real, train_fake), axis=0)
+            train_labels = np.concatenate((np.zeros(len(train_real)), np.ones(len(train_fake))))
+            train_order = np.random.default_rng(
+                np.random.SeedSequence([self.shuffle_secret, seed, index, 1])).permutation(len(train_values))
             # Mix whole 100-point samples along the batch axis; never flatten points.
             values = np.concatenate((real, fake), axis=0)
             labels = np.concatenate((np.zeros(len(real)), np.ones(len(fake))))
@@ -363,14 +407,46 @@ class Dealer:
             order = shuffle_rng.permutation(len(values))
             # Only coordinates cross the sandbox boundary; Dealer retains labels.
             self.log(f"    Running D on {len(values)} shuffled samples ({len(real)} real + {len(fake)} fake)...")
-            probabilities = self.sandbox.discriminate(sources["discriminator"], values[order])
+            probabilities = self.sandbox.discriminate(sources["discriminator"], values[order],
+                                                      train_values[train_order], train_labels[train_order])
             score = float(self.metric.evaluate(labels[order], probabilities))
+            # Undo the shuffle privately to build per-role feedback.
+            p = np.empty_like(probabilities)
+            p[order] = probabilities
+            p_real, p_fake = p[:len(real)], p[len(real):]
+            d_stats["real_correct"] += float(np.sum(p_real < 0.5))
+            d_stats["fake_correct"] += float(np.sum(p_fake >= 0.5))
+            d_stats["real_total"] += len(p_real)
+            d_stats["fake_total"] += len(p_fake)
+            d_stats["confident_errors"] += float(np.sum(p_real > 0.9) + np.sum(p_fake < 0.1))
+            d_stats["sum_p_real"] += float(p_real.sum())
+            d_stats["sum_p_fake"] += float(p_fake.sum())
+            # G only learns about ITS OWN fakes, indexed so it can regenerate them with
+            # sample(n, generator_seed). No real data, no D code, no real-sample scores.
+            ranked = np.argsort(-p_fake)
+            g_feedback.append({
+                "dataset": index, "generator_seed": data_seed, "n": len(p_fake),
+                "caught_by_D": int(np.sum(p_fake >= 0.5)),
+                "p_fake_quantiles_10_50_90": [round(float(q), 3) for q in np.quantile(p_fake, [0.1, 0.5, 0.9])],
+                "most_caught_indices": ranked[:5].tolist(),
+                "least_caught_indices": ranked[::-1][:5].tolist(),
+            })
             if not math.isfinite(score):
                 raise ValueError("Metric returned a nonfinite score")
             total += score * len(values)
             count += len(values)
         score = total / count
         objectives = {role: float(self.metric.objective(role, score)) for role in ROLES}
+        diagnostics = {
+            "discriminator": {
+                "accuracy_on_real": round(d_stats["real_correct"] / d_stats["real_total"], 4),
+                "accuracy_on_fake": round(d_stats["fake_correct"] / d_stats["fake_total"], 4),
+                "mean_p_fake_on_real": round(d_stats["sum_p_real"] / d_stats["real_total"], 4),
+                "mean_p_fake_on_fake": round(d_stats["sum_p_fake"] / d_stats["fake_total"], 4),
+                "confident_errors": int(d_stats["confident_errors"]),
+            },
+            "generator": {"own_fakes": g_feedback},
+        }
         if not all(math.isfinite(value) for value in objectives.values()):
             raise ValueError("Metric returned a nonfinite objective")
         for role in ROLES:
@@ -381,6 +457,7 @@ class Dealer:
                 "opponent_revision": self.histories[opponent].data["implementations"][pair[opponent]]["sha256"],
                 "opponent_file": sources[opponent].name,
                 "metrics": {self.metric.name: score}, "objective_loss": objectives[role],
+                "feedback": diagnostics[role],
             })
             history.save()
         evaluation = {"metrics": {self.metric.name: score}, "objectives": objectives}
@@ -562,6 +639,16 @@ def validate_datasets(datasets: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     return validated
 
 
+def split_datasets(datasets: dict[str, np.ndarray], seed: int) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Return {name: (train, test)}. Datasets with one sample reuse it for both (tiny test fixtures)."""
+    splits = {}
+    for index, (name, array) in enumerate(datasets.items()):
+        order = np.random.default_rng(np.random.SeedSequence([seed, index, 7])).permutation(len(array))
+        k = len(array) // 2
+        splits[name] = (array[order[:k]], array[order[k:]]) if k else (array, array)
+    return splits
+
+
 def load_datasets(paths: list[Path]) -> dict[str, np.ndarray]:
     datasets = {}
     for path in paths:
@@ -608,6 +695,8 @@ def main(argv=None):
                         help="Command inside each container, consuming/returning JSON; no shell expansion")
     parser.add_argument("--memory", default="512m")
     parser.add_argument("--cpus", type=float, default=1)
+    parser.add_argument("--d-baseline", choices=("informative", "constant"), default="informative",
+                        help="Starting discriminator (default: informative; constant 0.5 deadlocks G)")
     parser.add_argument("--metric", help="Optional importable module:factory implementing the Metric protocol")
     args = parser.parse_args(argv)
     try:
