@@ -1,0 +1,32 @@
+services:
+  generator:
+    build: .
+    container_name: agent-generator
+    working_dir: /work
+    stdin_open: true
+    tty: true
+    env_file: ./agents/generator/.env.agent
+    volumes:
+      - ./agents/generator:/work
+      - generator-config:/root/.claude      # separate settings/memory
+    networks: [gen-net]
+
+  discriminator:
+    build: .
+    container_name: agent-discriminator
+    working_dir: /work
+    stdin_open: true
+    tty: true
+    env_file: ./agents/discriminator/.env.agent
+    volumes:
+      - ./agents/discriminator:/work
+      - discriminator-config:/root/.claude
+    networks: [disc-net]
+
+volumes:
+  generator-config:
+  discriminator-config:
+
+networks:
+  gen-net:
+  disc-net:
