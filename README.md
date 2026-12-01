@@ -113,7 +113,64 @@ agents/generator/history/<run-id>/metadata.json
 agents/discriminator/history/<run-id>/*.py
 agents/discriminator/history/<run-id>/metadata.json
 runs/<run-id>/state.json                 # Dealer only; never mounted into agents
+runs/<run-id>/report.html                # Combined evolution report
+runs/<run-id>/reports/<role>/<file>.html  # One report per validated Python file
+runs/<run-id>/metrics.csv                # Decisions and exact before/after scores
+runs/<run-id>/terminal.log               # Copy of the readable terminal output
 ```
+
+### Reading the output and reports
+
+Terminal output identifies the active implementation and frozen opponent at
+each phase, then announces model generation, isolated validation, and evaluation.
+Each decision shows the incumbent and candidate metric, selection loss, and
+the change in loss. The outcomes mean:
+
+- **ACCEPTED:** the candidate passed validation and strictly improved selection
+  loss, so it becomes active.
+- **NOT SELECTED (valid candidate):** the candidate passed validation but tied
+  or scored worse. The previous implementation stays active; the candidate is
+  retained for inspection. JSON metadata keeps the status name `rejected`.
+- **FAILED:** generation, validation, or execution did not complete. The output
+  names the stage and reason, then says whether it will retry or keep the
+  incumbent after exhausting retries. A failed attempt has no successful score.
+
+The metric `binary_cross_entropy` (BCE) is not an accuracy percentage. A D that
+always predicts `0.5` has BCE about `0.693147`. D aims for lower BCE; G aims for
+higher BCE. Selection loss is BCE for D and **negative BCE for G**, so lower
+selection loss is always better. A negative G loss is expected. Custom metrics
+use their own `objective(role, score)` function and receive a generic explanation.
+
+Python filenames now describe their origin. For example,
+`discriminator_v001_c001_i01_a01.py` means version 1, cycle 1, iteration 1,
+attempt 1. `generator_v000_baseline.py` is the starting generator. Versions
+increase when a validated file is published; retries that fail validation
+are logged without publishing a Python file. Previous files are never overwritten.
+
+Open the printed `runs/<run-id>/report.html` path in a browser. Dealer refreshes
+the report after each attempt and at the end of the run, including failed or
+interrupted runs. Refresh the browser to see progress while Dealer is running.
+The report includes the currently selected files, their accepted parent lineage,
+a filterable submission timeline, exact incumbent/candidate score comparisons,
+failures, and a chronology naming both implementations in each evaluation.
+Click any validated file for its individual report with the agent's rationale,
+source diff against its parent, full source, and evaluation history. The report
+and its CSV stay outside the agents' mounts and work offline without extra packages.
+
+Compare decisions **within a phase**, where candidates share a frozen opponent
+and batch seeds. Scores across phases describe different matchups. The report's
+selected-pair score comes from an evaluation of the actual selected D and G,
+even when the most recently evaluated candidate was rejected.
+
+You can generate reports for an existing run without Docker or model/API calls:
+
+```bash
+uv run Dealer.py --report-run <run-id>
+```
+
+This also supports older runs with random filenames. It preserves their Python
+files and metadata, using the recorded parent links and evaluations to explain
+their history. Missing historical comparisons are shown as “Not recorded.”
 
 The agent manifests retain source hashes, parent revision, rationale, phase,
 iteration, status, failures, and evaluation history for each implementation.

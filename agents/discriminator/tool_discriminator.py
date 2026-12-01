@@ -29,6 +29,7 @@ DISCRIMINATOR_TOOL = {
 def submit_discriminator(
     arguments: str, output_dir: str | Path = "generated/discriminators", *,
     validator: RuntimeValidator | None = None,
+    filename: str | None = None,
 ) -> dict:
     """Handle discriminator tool-call arguments; the agent cannot select a kind."""
     try:
@@ -38,5 +39,5 @@ def submit_discriminator(
     submission = Submission(kind="discriminator", body=implementation.body)
     return submit_python(
         submission.model_dump_json(), output_dir,
-        template_dir=Path(__file__).parent, validator=validator,
+        template_dir=Path(__file__).parent, validator=validator, filename=filename,
     )

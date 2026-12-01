@@ -1,7 +1,7 @@
 """Build submissions; Dealer supplies runtime validation in an offline container."""
 
 import ast
-import os
+import re
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -43,12 +43,18 @@ def submit_python(
     *,
     template_dir: str | Path,
     validator: RuntimeValidator | None = None,
+    filename: str | None = None,
 ) -> dict:
     """Publish only after syntax and isolated runtime validation both succeed."""
     if validator is None:
         return {"ok": False, "error": "Dealer must supply an isolated runtime validator"}
     try:
         submission = Submission.model_validate_json(arguments)
+        if filename is not None and (
+            not re.fullmatch(r"[a-z0-9_]+\.py", filename)
+            or not filename.startswith(submission.kind + "_")
+        ):
+            raise ValueError("Filename must be a plain role-prefixed Python filename")
         source = build_source(submission, template_dir)
         with tempfile.TemporaryDirectory(prefix="dealer-validation-") as temporary:
             candidate = Path(temporary) / f"{submission.kind}.py"
@@ -56,9 +62,15 @@ def submit_python(
             validator(candidate, submission.kind)
         destination = Path(output_dir)
         destination.mkdir(parents=True, exist_ok=True)
-        descriptor, name = tempfile.mkstemp(suffix=".py", prefix=f"{submission.kind}_", dir=destination)
-        with os.fdopen(descriptor, "w") as artifact:
+        if filename is None:
+            version = 0
+            while (destination / f"{submission.kind}_v{version:03d}.py").exists():
+                version += 1
+            filename = f"{submission.kind}_v{version:03d}.py"
+        path = destination / filename
+        # Exclusive creation preserves earlier revisions, including on accidental reuse.
+        with path.open("x") as artifact:
             artifact.write(source)
-        return {"ok": True, "path": str(Path(name).resolve())}
+        return {"ok": True, "path": str(path.resolve())}
     except (ValueError, SyntaxError, OSError, RuntimeError) as error:
         return {"ok": False, "error": str(error)}

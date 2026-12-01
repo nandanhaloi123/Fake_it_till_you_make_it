@@ -27,6 +27,7 @@ GENERATOR_TOOL = {
 def submit_generator(
     arguments: str, output_dir: str | Path = "generated/generators", *,
     validator: RuntimeValidator | None = None,
+    filename: str | None = None,
 ) -> dict:
     """Handle generator tool-call arguments; the agent cannot select a kind."""
     try:
@@ -36,5 +37,5 @@ def submit_generator(
     submission = Submission(kind="generator", body=implementation.body)
     return submit_python(
         submission.model_dump_json(), output_dir,
-        template_dir=Path(__file__).parent, validator=validator,
+        template_dir=Path(__file__).parent, validator=validator, filename=filename,
     )
