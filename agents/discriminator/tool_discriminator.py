@@ -12,9 +12,11 @@ DISCRIMINATOR_TOOL = {
     "name": "submit_discriminator",
     "description": (
         "Create and validate a discriminator Python file from a fixed template. "
-        "Submit only the body of _discriminate(values), without a function "
-        "declaration or Markdown. values is a NumPy float array of shape "
-        "(n, 100, 2), containing n samples of 100 coordinate pairs each; "
+        "Submit only the body of _discriminate(values, train_values, train_labels), "
+        "without a function declaration or Markdown. values is a NumPy float array of shape "
+        "(n, 100, 2), containing n unlabelled samples of 100 coordinate pairs each. "
+        "train_values (m, 100, 2) with train_labels (m,), 0 = real and 1 = fake from the "
+        "current generator, is a labelled training set you may fit on inside the function. "
         "NumPy is available as np. Return a NumPy float array of "
         "shape (n,), one finite probability of being fake in [0, 1] per "
         "whole 100-point sample, not per coordinate pair. "

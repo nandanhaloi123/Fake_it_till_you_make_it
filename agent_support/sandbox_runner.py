@@ -14,8 +14,21 @@ def load_candidate(source: Path):
     return module
 
 
-def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None):
-    inputs = module.Inputs(n=n, seed=seed) if kind == "generator" else module.Inputs(values=values)
+def default_training_set(seed: int = 0):
+    """Small labelled set used when none is supplied (validation, unit tests)."""
+    rng = np.random.default_rng(seed)
+    train = np.concatenate((rng.normal(size=(4, 100, 2)), rng.normal(loc=1.0, size=(4, 100, 2))))
+    return train, np.repeat([0.0, 1.0], 4)
+
+
+def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None,
+            train_values=None, train_labels=None):
+    if kind == "generator":
+        inputs = module.Inputs(n=n, seed=seed)
+    else:
+        if train_values is None:
+            train_values, train_labels = default_training_set(seed)
+        inputs = module.Inputs(values=values, train_values=train_values, train_labels=train_labels)
     result = module.run(inputs)
     if not isinstance(result, module.Outputs):
         raise ValueError("run must return Outputs(total=...)")
@@ -34,6 +47,7 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--kind", choices=("generator", "discriminator"), required=True)
     parser.add_argument("--input", type=Path)
+    parser.add_argument("--train", type=Path, help="npz with train_values and train_labels (discriminator)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--n", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
@@ -52,7 +66,11 @@ def main():
         np.save(args.output, execute(module, "generator", n=args.n, seed=args.seed), allow_pickle=False)
     else:
         values = np.load(args.input, allow_pickle=False)
-        np.save(args.output, execute(module, "discriminator", values=values), allow_pickle=False)
+        train = {}
+        if args.train is not None:
+            with np.load(args.train, allow_pickle=False) as data:
+                train = {"train_values": data["train_values"], "train_labels": data["train_labels"]}
+        np.save(args.output, execute(module, "discriminator", values=values, **train), allow_pickle=False)
 
 
 if __name__ == "__main__":
