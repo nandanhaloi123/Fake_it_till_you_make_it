@@ -230,3 +230,6 @@ __marimo__/
 runs/
 agents/*/history/
 agents/*/.env.agent
+
+# Mac files
+*.DS_store
