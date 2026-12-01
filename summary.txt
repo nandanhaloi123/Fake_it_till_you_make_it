@@ -1,0 +1,22 @@
+Adversarial Science: how the system works
+
+Setup 
+• G agent (an LLM) owns G.py, a simulator with fixed interface G.sample(n, seed) -> array. Anything behind that interface can change: parameters, model family, the whole mechanism. 
+• D agent (an LLM) owns D.py, a classifier with fixed interface D.fit(real, fake) and D.predict(x) -> p(fake). It can use any statistic or model: moments, spectra, motif counts, a small CNN. 
+• Dealer (plain Python, not an LLM) holds the real data, runs both scripts in a sandbox (timeout, no network), computes the losses and passes messages. 
+• Real data is split into train (D can fit on it), test (the Dealer scores on it) and judge (never touched by either agent).
+
+The pipe (G and D never talk directly; the Dealer controls exactly what each side sees)
+
+    G submits G.py. The Dealer runs it and draws N fakes.
+    The Dealer shuffles N fakes with N held-out reals and sends the unlabelled batch to D: "which are fake?"
+    D returns p(fake) for each sample.
+    The Dealer scores both sides, then sends feedback: → to D: its loss, plus the true labels of that batch, as in a normal GAN. → to G: its loss only, plus a short summary such as "D caught 8/10". No real data and no D code ever reach G. Whether G may also see which of its samples were caught is the first thing we decide.
+    Turns alternate: while one agent rewrites its file, the other's file is frozen.
+
+Losses 
+• D loss: cross-entropy (or error rate) on the held-out mixed batch. A perfect D scores 0; a guessing D sits at log 2 (≈ 50% accuracy). 
+• G loss: D's success on G's fakes, e.g. mean log p(fake) over the fakes (the standard non-saturating GAN form) or simply the detection rate. G wins when D drops to chance. 
+• Equilibrium: D accuracy ≈ 50% and a D that keeps rewriting itself still can't push it back up. 
+• Independent judge (hidden from both agents): a fixed two-sample test on the judge split. For example, a fixed reference classifier (a classifier two-sample test) or a distribution distance such as MMD for distributions, motif and k-mer statistics for sequences, and power spectra for images. This guards against G fooling one particular D without actually matching the data. • Logged every round: both losses, the judge metric, a code diff and the agent's one-line rationale.
+
