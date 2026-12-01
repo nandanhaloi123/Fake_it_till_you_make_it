@@ -36,7 +36,7 @@ ROLES = ("discriminator", "generator")
 SUBMITTERS = {"generator": submit_generator, "discriminator": submit_discriminator}
 BASELINES = {
     "generator": "return Outputs(total=np.zeros((inputs.n, 100, 2), dtype=np.float64))",
-    "discriminator": "return np.full(values.shape[0], 0.5, dtype=np.float64)",
+    "discriminator": "return np.full(values.shape[0], 0.5, dtype=np.float64)",  # Ignores training data for now
 }
 # Nearest-class-mean on per-sample mean/std, fitted on the labelled training set. A constant
 # 0.5 D gives BCE = ln 2 for every G, so every G candidate ties and is rejected (deadlock).
