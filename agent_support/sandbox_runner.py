@@ -30,9 +30,14 @@ def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None,
             train_values, train_labels = default_training_set(seed)
         inputs = module.Inputs(values=values, train_values=train_values, train_labels=train_labels)
     result = module.run(inputs)
-    if not isinstance(result, module.Outputs):
-        raise ValueError("run must return Outputs(total=...)")
-    array = np.asarray(result.total, dtype=np.float64)
+    # LLMs often return the bare array, or an object of their own Outputs-like class.
+    # Accept anything carrying .total (or the array itself); shape/finiteness are checked below.
+    total = result.total if hasattr(result, "total") else result
+    try:
+        array = np.asarray(total, dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"run returned {type(result).__name__}; return Outputs(total=array) "
+                         "or a float array") from error
     expected = (n, 100, 2) if kind == "generator" else (len(values),)
     if array.shape != expected or not np.all(np.isfinite(array)):
         raise ValueError(f"Expected finite output of shape {expected}; got {array.shape}")

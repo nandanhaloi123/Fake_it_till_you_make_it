@@ -155,8 +155,8 @@ class DealerTests(unittest.TestCase):
         dealer.initialize()
         pair = {role: history.data["current"] for role, history in dealer.histories.items()}
         evaluation = dealer.evaluate(pair, 42, {"purpose": "test"})
-        # BCE is clipped at p in [0.01, 0.99], so a perfect D scores -ln(0.99).
-        self.assertAlmostEqual(evaluation["metrics"][metric.name], -np.log(0.99))
+        # BCE is clipped at p in [1e-6, 1 - 1e-6], so a perfect D scores -ln(1 - 1e-6).
+        self.assertAlmostEqual(evaluation["metrics"][metric.name], -np.log1p(-1e-6))
         self.assertEqual(len(sandbox.received), 2)
         for index, (_, real) in enumerate(dealer.splits.values()):
             # G is called twice per dataset: training fakes for D, then test fakes.
