@@ -1,0 +1,327 @@
+"""Tests use only hand-authored fixtures; production never runs submissions locally."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from Dealer import (
+    BASELINES, BinaryCrossEntropy, Config, Dealer, DockerAgent, DockerSandbox,
+    ExecutionError, load_datasets, preflight, validate_datasets,
+)
+from agent_support.sandbox_runner import execute, load_candidate
+from agent_support.submission_tool import Submission, build_source, submit_python
+from agent_support import agent_runner
+from agent_support.command_runner import run_command
+
+
+ROOT = Path(__file__).resolve().parents[1]
+GOOD_D = "return 1 / (1 + np.exp(np.clip(values.sum(axis=1) - 4, -50, 50)))"
+GOOD_G = "return Outputs(total=np.random.default_rng(inputs.seed).normal(loc=4, size=(inputs.n, 2)))"
+BAD_G = "return Outputs(total=np.random.default_rng(inputs.seed).normal(loc=-4, size=(inputs.n, 2)))"
+
+
+class FixtureSandbox:
+    """Local execution is limited to the trusted bodies written in this test file."""
+
+    def __init__(self):
+        self.calls = []
+
+    def validate(self, source, role):
+        module = load_candidate(source)
+        for n in (1, 4, 17):
+            execute(module, role, n=n, seed=42, values=np.zeros((n, 2)))
+
+    def generate(self, source, n, seed):
+        self.calls.append(("generator", source))
+        try:
+            return execute(load_candidate(source), "generator", n=n, seed=seed)
+        except Exception as error:
+            raise ExecutionError("generator", str(error)) from error
+
+    def discriminate(self, source, values):
+        self.calls.append(("discriminator", source))
+        try:
+            return execute(load_candidate(source), "discriminator", values=values)
+        except Exception as error:
+            raise ExecutionError("discriminator", str(error)) from error
+
+
+class FixtureAgent:
+    def __init__(self, bodies):
+        self.bodies = {role: iter(values) for role, values in bodies.items()}
+        self.requests = []
+
+    def request(self, role, request):
+        self.requests.append((role, request))
+        body = next(self.bodies[role], BASELINES[role])
+        return {"tool_name": f"submit_{role}", "arguments": json.dumps({"body": body}),
+                "rationale": "Trusted test fixture"}
+
+
+class DealerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.real = np.full((12, 2), 4.0)
+
+    def make_dealer(self, bodies, **options):
+        self.agent = FixtureAgent(bodies)
+        self.sandbox = FixtureSandbox()
+        return Dealer(Config(cycles=1, **options), {"private-real": self.real}, root=self.root,
+                      agent=self.agent, sandbox=self.sandbox)
+
+    def run_dealer(self, dealer):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return dealer.run()
+
+    def test_alternation_selection_and_frozen_opponents(self):
+        dealer = self.make_dealer({"discriminator": [GOOD_D, BASELINES["discriminator"]],
+                                   "generator": [GOOD_G, BAD_G]})
+        result = self.run_dealer(dealer)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([role for role, _ in self.agent.requests],
+                         ["discriminator", "discriminator", "generator", "generator"])
+        events = result["events"]
+        self.assertEqual([event["accepted"] for event in events], [True, False, True, False])
+        self.assertEqual(result["current"]["discriminator"], events[0]["implementation"])
+        self.assertEqual(result["current"]["generator"], events[2]["implementation"])
+        for role in ("generator", "discriminator"):
+            history = dealer.histories[role]
+            saved = json.loads((history.path / "metadata.json").read_text())
+            self.assertEqual(len(saved["implementations"]), 3)
+            for record in saved["implementations"].values():
+                self.assertTrue((history.path / record["file"]).is_file())
+                self.assertTrue(record["evaluations"])
+            # Every evaluation during a phase used the same opponent source hash.
+            phase_evaluations = [evaluation
+                for record in saved["implementations"].values()
+                for evaluation in record["evaluations"] if evaluation["phase"] == role]
+            self.assertEqual(len({item["opponent_revision"] for item in phase_evaluations}), 1)
+        for _, request in self.agent.requests:
+            serialized = json.dumps(request)
+            self.assertNotIn("private-real", serialized)
+            self.assertNotIn("values", serialized)
+            self.assertNotIn("source", serialized)
+
+    def test_tied_candidates_are_rejected(self):
+        dealer = self.make_dealer({"discriminator": [], "generator": []}, n=1)
+        result = self.run_dealer(dealer)
+        self.assertEqual([item["accepted"] for item in result["events"]], [False, False])
+        self.assertAlmostEqual(result["events"][0]["evaluation"]["metrics"]["binary_cross_entropy"], np.log(2))
+
+    def test_invalid_submissions_retry_without_publishing(self):
+        dealer = self.make_dealer({
+            "discriminator": ["return (", "return np.zeros(values.shape)", GOOD_D],
+            "generator": [GOOD_G],
+        }, n=1, retries=2)
+        self.run_dealer(dealer)
+        self.assertEqual([role for role, _ in self.agent.requests], ["discriminator"] * 3 + ["generator"])
+        history = dealer.histories["discriminator"]
+        self.assertEqual(len(history.data["failures"]), 2)
+        self.assertEqual(len(list(history.path.glob("*.py"))), 2)
+        self.assertIsNotNone(self.agent.requests[1][1]["previous_attempt"])
+
+    def test_retry_exhaustion_preserves_incumbent_and_continues(self):
+        dealer = self.make_dealer({"discriminator": ["raise ValueError('invalid')"] * 3,
+                                   "generator": []}, n=1, retries=2)
+        result = self.run_dealer(dealer)
+        history = dealer.histories["discriminator"]
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(len(history.data["failures"]), 3)
+        self.assertEqual(len(history.data["implementations"]), 1)
+        self.assertEqual(history.data["implementations"][history.data["current"]]["status"], "baseline")
+
+    def test_runtime_evaluation_failure_is_recorded_and_retried(self):
+        body = "if len(values) > 17:\n    raise ValueError('evaluation failure')\nreturn np.full(len(values), 0.5)"
+        dealer = self.make_dealer({"discriminator": [body, GOOD_D], "generator": []}, n=1, retries=1)
+        self.run_dealer(dealer)
+        statuses = [record["status"] for record in dealer.histories["discriminator"].data["implementations"].values()]
+        self.assertIn("evaluation_failed", statuses)
+        self.assertIn("accepted", statuses)
+
+    def test_opponent_errors_are_private(self):
+        body = "if np.max(values) > 1e6:\n    raise ValueError('PRIVATE_OPPONENT_DETAIL')\n" + GOOD_D
+        extreme = "return Outputs(total=np.full((inputs.n, 2), 1e20))"
+        dealer = self.make_dealer({"discriminator": [body], "generator": [extreme, GOOD_G]}, n=1, retries=1)
+        result = self.run_dealer(dealer)
+        self.assertIn("PRIVATE_OPPONENT_DETAIL", json.dumps(result))
+        self.assertNotIn("PRIVATE_OPPONENT_DETAIL", json.dumps(dealer.histories["generator"].data))
+        self.assertNotIn("PRIVATE_OPPONENT_DETAIL", json.dumps(self.agent.requests[-1]))
+
+    def test_history_tampering_is_detected(self):
+        dealer = self.make_dealer({"discriminator": [], "generator": []}, n=1)
+        dealer.initialize()
+        history = dealer.histories["generator"]
+        key = history.data["current"]
+        history.source(key).write_text("# changed")
+        with self.assertRaisesRegex(RuntimeError, "modified"):
+            history.source(key)
+
+    def test_explicit_cycle_count_and_invalid_hyperparameters(self):
+        for kwargs in ({"cycles": 0}, {"cycles": 1, "n": 0}, {"cycles": 1, "retries": -1}):
+            with self.assertRaises(ValueError):
+                Config(**kwargs)
+        agent = FixtureAgent({"discriminator": [], "generator": []})
+        dealer = Dealer(Config(cycles=2, n=1), {"x": self.real}, root=self.root,
+                        agent=agent, sandbox=FixtureSandbox())
+        self.run_dealer(dealer)
+        self.assertEqual([role for role, _ in agent.requests], ["discriminator", "generator"] * 2)
+
+    def test_dataset_formats_and_shape_validation(self):
+        single = self.root / "single.npy"
+        multiple = self.root / "multiple.npz"
+        np.save(single, self.real)
+        np.savez(multiple, first=self.real, second=np.zeros((3, 2)))
+        self.assertEqual(len(load_datasets([single, multiple])), 3)
+        for values in (np.zeros((2, 3)), np.zeros(2), np.empty((0, 2)), np.full((2, 2), np.nan)):
+            with self.assertRaises(ValueError):
+                validate_datasets({"invalid": values})
+
+    def test_metric_extension(self):
+        class CustomMetric:
+            name = "custom_metric"
+            def evaluate(self, labels, probabilities):
+                return float(np.mean((labels - probabilities) ** 2))
+            def objective(self, role, score):
+                return score if role == "discriminator" else -score
+        dealer = Dealer(Config(cycles=1, n=1), {"x": self.real}, root=self.root,
+                        metric=CustomMetric(), agent=FixtureAgent({"generator": [], "discriminator": []}),
+                        sandbox=FixtureSandbox())
+        result = self.run_dealer(dealer)
+        self.assertEqual(result["metric"], "custom_metric")
+        self.assertEqual(result["events"][0]["evaluation"]["metrics"], {"custom_metric": 0.25})
+
+    def test_submission_requires_runtime_validation(self):
+        result = submit_python(json.dumps({"kind": "generator", "body": BASELINES["generator"]}),
+                               self.root / "unvalidated", template_dir=ROOT / "agents/generator")
+        self.assertFalse(result["ok"])
+        self.assertFalse((self.root / "unvalidated").exists())
+
+    def test_discriminator_requires_one_probability_per_row(self):
+        source = self.root / "wrong.py"
+        source.write_text(build_source(Submission(kind="discriminator", body="return np.full(values.shape, 0.5)"),
+                                       ROOT / "agents/discriminator"))
+        with self.assertRaises(ValueError):
+            execute(load_candidate(source), "discriminator", values=np.zeros((3, 2)))
+
+    def test_sandbox_mounts_only_candidate_and_no_network(self):
+        source = self.root / "candidate.py"
+        source.write_text("# trusted fixture")
+        commands = []
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            if command[1] == "run":
+                mount = next(value for value in command if "target=/output" in value)
+                output = Path(mount.split("source=", 1)[1].split(",target=", 1)[0])
+                np.save(output / "result.npy", np.zeros((3, 2)))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("Dealer.subprocess.run", side_effect=fake_run):
+            result = DockerSandbox(Config(cycles=1)).generate(source, 3, 42)
+        command = commands[0]
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertIn("--read-only", command)
+        self.assertIn("no-new-privileges", command)
+        self.assertFalse(any(".env" in item or "/agents/" in item for item in command))
+        self.assertEqual(commands[-1][:3], ["docker", "rm", "--force"])
+        self.assertEqual(result.shape, (3, 2))
+
+    def test_sandbox_timeout_removes_container(self):
+        source = self.root / "candidate.py"
+        source.write_text("# trusted fixture")
+        with patch("Dealer.subprocess.run", side_effect=[
+            subprocess.TimeoutExpired("docker run", 1), SimpleNamespace(returncode=0),
+        ]) as run:
+            with self.assertRaises(ExecutionError):
+                DockerSandbox(Config(cycles=1)).validate(source, "generator")
+        self.assertEqual(run.call_args_list[-1].args[0][:3], ["docker", "rm", "--force"])
+
+    def test_agent_command_uses_json_stdin_without_shell(self):
+        response = {"tool_name": "submit_generator", "arguments": '{"body":"return Outputs(total=np.zeros((inputs.n, 2)))"}'}
+        with patch("Dealer.subprocess.run", return_value=SimpleNamespace(
+            returncode=0, stdout=json.dumps(response), stderr=""
+        )) as run:
+            self.assertEqual(DockerAgent(Config(cycles=1)).request("generator", {"role": "generator"}), response)
+        self.assertEqual(run.call_args.args[0][:4], ["docker", "exec", "-i", "agent-generator"])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"role": "generator"})
+        self.assertNotIn("shell", run.call_args.kwargs)
+
+    def test_no_docker_means_no_host_fallback(self):
+        with patch("Dealer.shutil.which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "no host execution fallback"):
+                preflight(Config(cycles=1))
+
+    def test_returned_array_header_is_checked_before_loading(self):
+        source = self.root / "candidate.py"
+        source.write_text("# trusted fixture")
+        def fake_run(command, **kwargs):
+            if command[1] == "run":
+                mount = next(value for value in command if "target=/output" in value)
+                output = Path(mount.split("source=", 1)[1].split(",target=", 1)[0])
+                with (output / "result.npy").open("wb") as stream:
+                    np.lib.format.write_array_header_1_0(stream, {
+                        "descr": "<f8", "fortran_order": False, "shape": (10**12, 2),
+                    })
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("Dealer.subprocess.run", side_effect=fake_run), patch("Dealer.np.load") as load:
+            with self.assertRaises(ExecutionError):
+                DockerSandbox(Config(cycles=1)).generate(source, 3, 42)
+            load.assert_not_called()
+
+    def test_model_runner_only_sends_own_history_and_custom_tool(self):
+        workspace = self.root / "generator"
+        history = workspace / "history" / "test"
+        history.mkdir(parents=True)
+        (history / "own.py").write_text("# OWN_SOURCE")
+        (history / "metadata.json").write_text('{"own_metric": 0.5}')
+        peer = self.root / "discriminator"
+        peer.mkdir()
+        (peer / "private.py").write_text("# PRIVATE_PEER_SOURCE")
+        module = __import__("agents.generator.tool_generator", fromlist=["GENERATOR_TOOL"])
+        arguments = json.dumps({"body": BASELINES["generator"]})
+        message = SimpleNamespace(content="rationale", tool_calls=[SimpleNamespace(
+            function=SimpleNamespace(name="submit_generator", arguments=arguments)
+        )])
+        with patch.object(agent_runner, "OpenAI") as client_class, \
+             patch.object(agent_runner.importlib, "import_module", return_value=module), \
+             patch.dict(os.environ, {"OPENLLM_API_KEY": "test-key", "OPENLLM_MODEL": "test-model"}), \
+             patch.object(sys, "path", list(sys.path)):
+            client = client_class.return_value
+            client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+            response = agent_runner.run_turn({"role": "generator", "history_dir": "history/test",
+                                               "api_timeout": 30}, workspace=workspace)
+            kwargs = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(response["arguments"], arguments)
+        self.assertIn("OWN_SOURCE", json.dumps(kwargs["messages"]))
+        self.assertNotIn("PRIVATE_PEER_SOURCE", json.dumps(kwargs["messages"]))
+        self.assertEqual(kwargs["tools"][0]["function"]["name"], "submit_generator")
+        self.assertTrue(kwargs["tools"][0]["function"]["strict"])
+        self.assertNotIn("type", kwargs["tools"][0]["function"])
+
+    def test_model_runner_rejects_history_outside_workspace(self):
+        with self.assertRaisesRegex(ValueError, "History must belong"):
+            agent_runner.run_turn({"role": "generator", "history_dir": "../other"}, workspace=self.root)
+
+    def test_command_runner_timeout_and_json_passthrough(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = run_command([sys.executable, "-c", "import sys; print(sys.stdin.read())"], '{"ok":true}', 5)
+            timed_out = run_command([sys.executable, "-c", "import time; time.sleep(10)"], "", 0.05)
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(stdout.getvalue()), {"ok": True})
+        self.assertEqual(timed_out, 124)
+        self.assertIn("timeout", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,31 +1,40 @@
 services:
   generator:
-    build: .
+    build:
+      context: .
+      dockerfile: Docker
+      target: agent
     container_name: agent-generator
     working_dir: /work
     stdin_open: true
     tty: true
     env_file: ./agents/generator/.env.agent
     volumes:
-      - ./agents/generator:/work
-      - generator-config:/root/.claude      # separate settings/memory
+      - ./agents/generator:/work:ro
     networks: [gen-net]
 
   discriminator:
-    build: .
+    build:
+      context: .
+      dockerfile: Docker
+      target: agent
     container_name: agent-discriminator
     working_dir: /work
     stdin_open: true
     tty: true
     env_file: ./agents/discriminator/.env.agent
     volumes:
-      - ./agents/discriminator:/work
-      - discriminator-config:/root/.claude
+      - ./agents/discriminator:/work:ro
     networks: [disc-net]
 
-volumes:
-  generator-config:
-  discriminator-config:
+  sandbox:
+    profiles: [sandbox]
+    build:
+      context: .
+      dockerfile: Docker
+      target: sandbox
+    image: adversarial-science-sandbox:latest
+    network_mode: none
 
 networks:
   gen-net:

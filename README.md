@@ -40,18 +40,98 @@ uv run check_keys.py      # verify the key works
 
 ### Using Docker
 
-To run the agents in Docker containers:
+Dealer uses two long-running agent containers. Each model sees only its own
+workspace; Dealer runs submitted Python in separate, disposable containers with
+networking disabled. Models use the existing Open LLM API configuration from
+inside their agent containers.
 
 ```bash
-# Build the Docker images (first time, or after pyproject.toml changes)
-docker compose build
+# Configure each agent's API connection (fill in the key/model in each file)
+cp .env.example agents/generator/.env.agent
+cp .env.example agents/discriminator/.env.agent
 
-# Terminal 1 - Start the generator agent
-docker compose run --rm generator
+# Build both agent images and the execution sandbox
+docker compose --profile sandbox build
 
-# Terminal 2 - Start the discriminator agent
-docker compose run --rm discriminator
+# Start the agents; Dealer invokes their model runners using docker exec
+docker compose up -d generator discriminator
+
+# Explicit synthetic-data smoke run, until real data is available
+uv run Dealer.py --demo --cycles 1
+
+# Evaluate on your held-out 2D datasets (.npy or .npz)
+uv run Dealer.py --data /path/to/first.npy /path/to/second.npz --cycles 10 --n 2 --retries 5
 ```
+
+### Dealer
+
+`Dealer.py` first creates a seeded standard-normal generator and a discriminator
+that predicts `0.5`. Each cycle freezes G for `n` discriminator improvement
+iterations, then freezes D for `n` generator improvement iterations. A candidate
+replaces the incumbent only when its objective loss is strictly lower. Rejected
+candidates remain in the agent's history. `--cycles` is required; `--n` defaults
+to 2 and `--retries` to 5 retries after the initial failed attempt. Exhausting
+retries records the failure, preserves the incumbent, and advances to the next
+iteration. A failure to evaluate the incumbent at a phase boundary stops the run.
+
+Each dataset must be a nonempty finite array of shape `(samples, 2)`. A `.npz`
+file can contain several such arrays. Dealer generates an equal number of fake
+rows per dataset, shuffles real and fake rows, and asks D for one probability
+of being fake per row, shaped `(samples,)`. The existing `Inputs` / `run` /
+`Outputs(total=...)` interface is preserved. D's template validates one
+probability per row. G receives no real samples; D receives the mixed samples
+only inside its execution sandbox. Neither model receives real-data files or
+the opponent's code. These are evaluation datasets; no train/judge split or
+independent judge is currently implemented.
+
+The initial metric is binary cross-entropy, pooled over the balanced batches
+from all datasets. D minimizes this value; G minimizes its negative (maximizing
+D's loss). Chance D has cross-entropy `log(2)`. The current pair and each
+candidate are compared with the same phase seed and frozen opponent. Code must
+be deterministic for the same inputs/seed. To replace the metric, implement
+`name`, `evaluate(labels, probabilities)`, and `objective(role, score)` as in
+`BinaryCrossEntropy` in `Dealer.py`, then pass `--metric your_module:YourMetric`.
+`objective` must return a finite loss to minimize for the requested role.
+
+Each agent's folder is mounted read-only. Only Dealer publishes validated
+submissions and updates their manifests:
+
+```text
+agents/generator/history/<run-id>/*.py
+agents/generator/history/<run-id>/metadata.json
+agents/discriminator/history/<run-id>/*.py
+agents/discriminator/history/<run-id>/metadata.json
+runs/<run-id>/state.json                 # Dealer only; never mounted into agents
+```
+
+The agent manifests retain source hashes, parent revision, rationale, phase,
+iteration, status, failures, and evaluation history for each implementation.
+Submissions pass the role-specific custom tool before publication; shared
+validation/building code lives in `agent_support/submission_tool.py`. Tool
+handlers never import or execute a candidate on the host. Runtime contract
+checks and actual evaluation both run in fresh containers with no network,
+read-only root filesystems, timeouts, and CPU/memory/process limits. The generator
+sandbox gets its own source, sample count, and seed. The discriminator sandbox
+gets its own source and an unlabeled mixed batch. Neither gets credentials or
+the other's source/history.
+
+Agent runners list installed packages and instruct models to use only those
+packages and Python's standard library. To add dependencies, update
+`pyproject.toml`, run `uv sync`, and rebuild all images. `--script-timeout`,
+`--agent-timeout`, `--memory`, and `--cpus` control runtime limits.
+
+To use a different model runner, set `--agent-command 'your command'`. Dealer
+executes it inside the role's container without a shell. It receives JSON on
+stdin containing `role`, a workspace-relative `history_dir`, cycle/phase/iteration,
+`api_timeout`, and previous-attempt feedback. It must return exactly one JSON
+object on stdout with `tool_name` (`submit_generator` or `submit_discriminator`),
+`arguments` (a JSON string containing `body`), and optional `rationale`. Dealer
+executes the tool handler and isolated validation; the model runner only generates
+the tool call. Use stderr for runner diagnostics.
+
+Run the local tests with `uv run python -m unittest discover -s tests -v`. Tests
+use hand-authored fixtures and mocks for Docker/API boundaries; the `--demo`
+command above exercises real containers and requires working API credentials.
 
 ### API key
 

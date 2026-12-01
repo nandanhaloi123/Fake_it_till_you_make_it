@@ -1,10 +1,15 @@
-FROM node:22-slim
+FROM python:3.12-slim AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 python3-venv \
-    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/opt/dealer
+WORKDIR /opt/dealer
+COPY pyproject.toml /tmp/pyproject.toml
+RUN python -c "import subprocess, sys, tomllib; deps = tomllib.load(open('/tmp/pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *deps])"
+COPY agent_support /opt/dealer/agent_support
 
-# Replace with your agent tool if it's not Claude Code
-RUN npm install -g @anthropic-ai/claude-code
-
+FROM runtime AS agent
 WORKDIR /work
-CMD ["bash"]
+CMD ["sleep", "infinity"]
+
+FROM runtime AS sandbox
+WORKDIR /tmp
+ENTRYPOINT ["python", "-m", "agent_support.sandbox_runner"]

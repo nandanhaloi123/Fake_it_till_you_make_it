@@ -1,0 +1,59 @@
+"""Entrypoint used only in ephemeral Docker containers with networking disabled."""
+
+import argparse
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+
+
+def load_candidate(source: Path):
+    spec = importlib.util.spec_from_file_location("candidate", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None):
+    inputs = module.Inputs(n=n, seed=seed) if kind == "generator" else module.Inputs(values=values)
+    result = module.run(inputs)
+    if not isinstance(result, module.Outputs):
+        raise ValueError("run must return Outputs(total=...)")
+    array = np.asarray(result.total, dtype=np.float64)
+    expected = (n, 2) if kind == "generator" else (len(values),)
+    if array.shape != expected or not np.all(np.isfinite(array)):
+        raise ValueError(f"Expected finite output of shape {expected}; got {array.shape}")
+    if kind == "discriminator" and np.any((array < 0) | (array > 1)):
+        raise ValueError("Probabilities must be in [0, 1]")
+    return array
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("validate", "generate", "discriminate"))
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--kind", choices=("generator", "discriminator"), required=True)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--n", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    module = load_candidate(args.source)
+    if args.operation == "validate":
+        for n in (1, 4, 17):
+            for seed in (0, 42):
+                values = np.random.default_rng(seed).normal(size=(n, 2))
+                first = execute(module, args.kind, n=n, seed=seed, values=values.copy())
+                second = execute(module, args.kind, n=n, seed=seed, values=values.copy())
+                if not np.array_equal(first, second):
+                    raise ValueError("Implementations must be deterministic for the same inputs/seed")
+        args.output.write_text("validated\n")
+    elif args.operation == "generate":
+        np.save(args.output, execute(module, "generator", n=args.n, seed=args.seed), allow_pickle=False)
+    else:
+        values = np.load(args.input, allow_pickle=False)
+        np.save(args.output, execute(module, "discriminator", values=values), allow_pickle=False)
+
+
+if __name__ == "__main__":
+    main()

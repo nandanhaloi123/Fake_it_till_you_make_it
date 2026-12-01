@@ -1,0 +1,64 @@
+"""Build submissions; Dealer supplies runtime validation in an offline container."""
+
+import ast
+import os
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from textwrap import indent
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+
+class Implementation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    body: str
+
+
+class Submission(Implementation):
+    kind: Literal["generator", "discriminator"]
+
+
+RuntimeValidator = Callable[[Path, str], None]
+
+
+def build_source(submission: Submission, template_dir: str | Path) -> str:
+    tree = ast.parse((Path(template_dir) / f"template_{submission.kind}.py").read_text())
+    function_name = "run" if submission.kind == "generator" else "_discriminate"
+    implementation = ast.parse("def implementation():\n" + indent(submission.body, "    "))
+    target = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    )
+    target.body = implementation.body[0].body
+    source = ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+    compile(source, f"{submission.kind}.py", "exec")
+    return source
+
+
+def submit_python(
+    arguments: str,
+    output_dir: str | Path,
+    *,
+    template_dir: str | Path,
+    validator: RuntimeValidator | None = None,
+) -> dict:
+    """Publish only after syntax and isolated runtime validation both succeed."""
+    if validator is None:
+        return {"ok": False, "error": "Dealer must supply an isolated runtime validator"}
+    try:
+        submission = Submission.model_validate_json(arguments)
+        source = build_source(submission, template_dir)
+        with tempfile.TemporaryDirectory(prefix="dealer-validation-") as temporary:
+            candidate = Path(temporary) / f"{submission.kind}.py"
+            candidate.write_text(source)
+            validator(candidate, submission.kind)
+        destination = Path(output_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        descriptor, name = tempfile.mkstemp(suffix=".py", prefix=f"{submission.kind}_", dir=destination)
+        with os.fdopen(descriptor, "w") as artifact:
+            artifact.write(source)
+        return {"ok": True, "path": str(Path(name).resolve())}
+    except (ValueError, SyntaxError, OSError, RuntimeError) as error:
+        return {"ok": False, "error": str(error)}

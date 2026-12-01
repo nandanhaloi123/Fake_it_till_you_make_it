@@ -225,3 +225,8 @@ __marimo__/
 # IDEs
 .idea/
 .vscode/
+
+# Dealer outputs and agent credentials
+runs/
+agents/*/history/
+agents/*/.env.agent
