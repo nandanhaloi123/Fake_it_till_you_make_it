@@ -51,7 +51,9 @@ INFORMATIVE_D_BASELINE = (
         "scale = ft.std(axis=0) + 1e-9\n"
         "d_real = (((f - ft[train_labels == 0].mean(axis=0)) / scale) ** 2).sum(axis=1)\n"
         "d_fake = (((f - ft[train_labels == 1].mean(axis=0)) / scale) ** 2).sum(axis=1)\n"
-        "return 1 / (1 + np.exp(np.clip(d_fake - d_real, -50, 50)))"
+        # Distance ratio instead of a sigmoid: never saturates at 0/1, so even a poor G
+        # moves p(fake) when it improves (a saturated D gives G no signal at all).
+        "return d_real / (d_real + d_fake + 1e-12)"
 )
 
 
